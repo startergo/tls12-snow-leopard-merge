@@ -77,3 +77,4 @@ _SSLSetECDSACurves
 _SSLGetNumberOfClientAuthTypes
 _SSLGetClientAuthTypes
 _SSLGetNegotiatedClientAuthType
+_SSLInternalGetNegotiatedExtensions

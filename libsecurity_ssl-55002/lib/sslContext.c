@@ -1100,6 +1100,14 @@ OSStatus SSLInternalSetSessionTicket(SSLContextRef ctx, const void *ticket, size
     return SSLCopyBufferFromData(ticket, ticketLength, &ctx->sessionTicket);
 }
 
+OSStatus SSLInternalGetNegotiatedExtensions(SSLContextRef ctx, Boolean *ems, Boolean *secureRenegotiation)
+{
+    if (!ctx) return paramErr;
+    if (ems) *ems = ctx->emsNegotiated;
+    if (secureRenegotiation) *secureRenegotiation = ctx->secureRenegotiation;
+    return noErr;
+}
+
 OSStatus SSLGetNegotiatedCurve(SSLContextRef ctx, SSL_ECDSA_NamedCurve *namedCurve)
 {
     if (!ctx || !namedCurve) return paramErr;

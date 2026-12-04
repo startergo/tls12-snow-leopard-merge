@@ -119,21 +119,123 @@ SSLEncodeServerHello(SSLRecord *serverHello, SSLContext *ctx)
     return noErr;
 }
 
+static int
+sslConstTimeEqual(const UInt8 *a, const UInt8 *b, size_t len)
+{
+    UInt8 diff = 0;
+    size_t i;
+    for (i = 0; i < len; i++) {
+        diff |= (UInt8)(a[i] ^ b[i]);
+    }
+    return (diff == 0);
+}
+
+static OSStatus
+SSLProcessServerHelloExtensions(UInt8 *p, UInt8 *eom, SSLContext *ctx, Boolean *seenRenegInfoOut)
+{
+    UInt32  extTotal;
+    UInt8  *end;
+    Boolean seenEMS = false;
+    Boolean seenRI  = false;
+
+    *seenRenegInfoOut = false;
+    if ((size_t)(eom - p) < 2) {
+        sslErrorLog("SSLProcessServerHelloExtensions: truncated ext length\n");
+        return errSSLProtocol;
+    }
+    extTotal = SSLDecodeInt(p, 2);
+    p += 2;
+    if (extTotal > (size_t)(eom - p)) {
+        sslErrorLog("SSLProcessServerHelloExtensions: ext length overrun\n");
+        return errSSLProtocol;
+    }
+    end = p + extTotal;
+
+    while (p < end) {
+        UInt32 extType, extLen;
+        if ((size_t)(end - p) < 4) {
+            sslErrorLog("SSLProcessServerHelloExtensions: truncated ext header\n");
+            return errSSLProtocol;
+        }
+        extType = SSLDecodeInt(p, 2); p += 2;
+        extLen  = SSLDecodeInt(p, 2); p += 2;
+        if (extLen > (size_t)(end - p)) {
+            sslErrorLog("SSLProcessServerHelloExtensions: ext %u overrun\n", (unsigned)extType);
+            return errSSLProtocol;
+        }
+
+        switch (extType) {
+            case SSL_HE_ExtendedMasterSecret:
+                /* RFC 7627 §5.1: must be empty, non-duplicate, only if requested and TLS >= 1.0 */
+                if (seenEMS || extLen != 0 ||
+                    !ctx->emsRequested || ctx->negProtocolVersion < TLS_Version_1_0) {
+                    sslErrorLog("SSLProcessServerHelloExtensions: invalid EMS ext (len=%u req=%d ver=0x%x)\n",
+                        (unsigned)extLen, (int)ctx->emsRequested, (unsigned)ctx->negProtocolVersion);
+                    return errSSLProtocol;
+                }
+                seenEMS = true;
+                ctx->emsNegotiated = true;
+                break;
+
+            case SSL_HE_RenegotiationInfo:
+                /* RFC 5746 §3.4 / §3.5 */
+                if (seenRI) {
+                    sslErrorLog("SSLProcessServerHelloExtensions: duplicate RI ext\n");
+                    return errSSLProtocol;
+                }
+                seenRI = true;
+                *seenRenegInfoOut = true;
+                if (extLen < 1 || p[0] != (extLen - 1)) {
+                    sslErrorLog("SSLProcessServerHelloExtensions: malformed RI ext (len=%u)\n",
+                        (unsigned)extLen);
+                    return errSSLNegotiation;
+                }
+                if (ctx->initialHandshakeDone) {
+                    UInt32 expectedLen = (UInt32)ctx->clientVerifyDataLen + (UInt32)ctx->serverVerifyDataLen;
+                    if (!ctx->secureRenegotiation ||
+                        p[0] != expectedLen ||
+                        !sslConstTimeEqual(p + 1, ctx->clientVerifyData, ctx->clientVerifyDataLen) ||
+                        !sslConstTimeEqual(p + 1 + ctx->clientVerifyDataLen,
+                                           ctx->serverVerifyData, ctx->serverVerifyDataLen)) {
+                        sslErrorLog("SSLProcessServerHelloExtensions: RI verify_data mismatch on renegotiation\n");
+                        return errSSLNegotiation;
+                    }
+                } else {
+                    if (p[0] != 0) {
+                        sslErrorLog("SSLProcessServerHelloExtensions: non-empty RI on initial handshake\n");
+                        return errSSLNegotiation;
+                    }
+                    ctx->secureRenegotiation = true;
+                }
+                break;
+
+            default:
+                break;
+        }
+        p += extLen;
+    }
+    return noErr;
+}
+
 OSStatus
 SSLProcessServerHello(SSLBuffer message, SSLContext *ctx)
 {   OSStatus            err;
     SSLProtocolVersion  protocolVersion, negVersion;
     unsigned int        sessionIDLen;
     UInt8               *p;
-    
+    UInt8               *eom;
+    Boolean             seenRenegInfo = false;
+
     assert(ctx->protocolSide == SSL_ClientSide);
-    
+    ctx->emsNegotiated = false;
+
     if (message.length < 38) {
     	sslErrorLog("SSLProcessServerHello: msg len error\n");
         return errSSLProtocol;
     }
     p = message.data;
-    
+    eom = message.data + message.length;
+
     protocolVersion = (SSLProtocolVersion)SSLDecodeInt(p, 2);
     p += 2;
 	err = sslVerifyProtVersion(ctx, protocolVersion, &negVersion);
@@ -160,40 +262,56 @@ SSLProcessServerHello(SSLBuffer message, SSLContext *ctx)
 	}
     sslLogNegotiateDebug("===SSL3 client: negVersion is %d_%d",
 		(negVersion >> 8) & 0xff, negVersion & 0xff);
-    
+
     memcpy(ctx->serverRandom, p, 32);
     p += 32;
-    
+
     sessionIDLen = *p++;
-    if (message.length < (38 + sessionIDLen)) {
+    if (sessionIDLen > 32 || message.length < (38 + sessionIDLen)) {
     	sslErrorLog("SSLProcessServerHello: msg len error 2\n");
         return errSSLProtocol;
     }
+    /* Free any prior sessionID (avoids leak + stale ID on renegotiation) */
+    SSLFreeBuffer(&ctx->sessionID, ctx);
     if (sessionIDLen > 0 && ctx->peerID.data != 0)
     {   err = SSLAllocBuffer(&ctx->sessionID, sessionIDLen, ctx);
-        if (err == 0)
-            memcpy(ctx->sessionID.data, p, sessionIDLen);
+        if (err != 0)
+            return err;
+        memcpy(ctx->sessionID.data, p, sessionIDLen);
     }
     p += sessionIDLen;
-    
+
     ctx->selectedCipher = (UInt16)SSLDecodeInt(p,2);
-    sslLogNegotiateDebug("===ssl3: server requests cipherKind %x", 
+    sslLogNegotiateDebug("===ssl3: server requests cipherKind %x",
     	(unsigned)ctx->selectedCipher);
     p += 2;
     if ((err = FindCipherSpec(ctx)) != 0) {
         return err;
     }
-    
+
     if (*p++ != 0)      /* Compression */
         return unimpErr;
-    
-	/* any remaining data is server hello extensions, none of which we deal with */
+
+    if (p < eom) {
+        if ((err = SSLProcessServerHelloExtensions(p, eom, ctx, &seenRenegInfo)) != 0) {
+            return err;
+        }
+    }
+    if (ctx->initialHandshakeDone) {
+        /* RFC 5746 §3.5: renegotiation ServerHello MUST carry renegotiation_info */
+        if (!seenRenegInfo) {
+            sslErrorLog("SSLProcessServerHello: missing renegotiation_info on renegotiation\n");
+            return errSSLNegotiation;
+        }
+    } else if (!seenRenegInfo) {
+        ctx->secureRenegotiation = false;
+    }
     return noErr;
 }
 
 OSStatus
 SSLEncodeClientHello(SSLRecord *clientHello, SSLContext *ctx)
-{   
+{
 	unsigned		length, i;
     OSStatus        err;
     unsigned char   *p;
@@ -204,13 +322,16 @@ SSLEncodeClientHello(SSLRecord *clientHello, SSLContext *ctx)
 	UInt32			pointFormatLen = 0;
 	UInt32			suppCurveLen = 0;
 	UInt32			sigAlgsLen = 0;
+	UInt32			emsExtLen = 0;
+	UInt32			riExtLen = 0;
 	UInt32			totalExtenLen = 0;
-	
+	Boolean			sendScsv = (!ctx->initialHandshakeDone) ? true : false;
+
     assert(ctx->protocolSide == SSL_ClientSide);
-	
+
 	clientHello->contents.length = 0;
 	clientHello->contents.data = NULL;
-	
+
     sessionIDLen = 0;
     if (ctx->resumableSession.data != 0)
     {   if ((err = SSLRetrieveSessionID(ctx->resumableSession,
@@ -219,9 +340,9 @@ SSLEncodeClientHello(SSLRecord *clientHello, SSLContext *ctx)
         }
         sessionIDLen = sessionIdentifier.length;
     }
-    
-    length = 39 + 2*(ctx->numValidNonSSLv2Specs) + sessionIDLen;
-    
+
+    length = 39 + 2*(ctx->numValidNonSSLv2Specs) + (sendScsv ? 2 : 0) + sessionIDLen;
+
 	err = sslGetMaxProtVersion(ctx, &clientHello->protocolVersion);
 	if(err) {
 		goto err_exit;
@@ -284,9 +405,26 @@ SSLEncodeClientHello(SSLRecord *clientHello, SSLContext *ctx)
 		sigAlgsLen = 2 + 2 + 2 + (6 * 2);
 		totalExtenLen += sigAlgsLen;
 	}
+	/* RFC 7627: Extended Master Secret extension (0x0017, empty) for TLS >= 1.0 */
+	if(clientHello->protocolVersion >= TLS_Version_1_0) {
+		emsExtLen = 2 + 2;
+		totalExtenLen += emsExtLen;
+		ctx->emsRequested = true;
+	} else {
+		ctx->emsRequested = false;
+	}
+	/* RFC 5746 §3.5: on renegotiation, carry client_verify_data in 0xFF01 (no SCSV) */
+	if(ctx->initialHandshakeDone && ctx->secureRenegotiation) {
+		riExtLen = 2 + 2 + 1 + ctx->clientVerifyDataLen;
+		totalExtenLen += riExtLen;
+	}
 	if(totalExtenLen != 0) {
 		if(totalExtenLen > 0xffff) {
 			sslErrorLog("Total extensions length EXCEEDED\n");
+			if(riExtLen != 0) {
+				err = errSSLInternal;
+				goto err_exit;
+			}
 			totalExtenLen = 0;
 			sessionTicketLen = 0;
 			serverNameLen = 0;
@@ -295,16 +433,19 @@ SSLEncodeClientHello(SSLRecord *clientHello, SSLContext *ctx)
 			sigAlgsLen = 0;   /* FIX: was omitted; left the sig_algs writer
 			                   * armed while the allocation dropped extension
 			                   * space -> 10-byte heap overflow on CFNetwork. */
+			emsExtLen = 0;
+			riExtLen = 0;
+			ctx->emsRequested = false;
 		}
 		else {
 			length += (totalExtenLen + 2);
 		}
 	}
-		
+
     clientHello->contentType = SSL_RecordTypeHandshake;
     if ((err = SSLAllocBuffer(&clientHello->contents, length + 4, ctx)) != 0)
         goto err_exit;
-    
+
     p = clientHello->contents.data;
     *p++ = SSL_HdskClientHello;
     p = SSLEncodeInt(p, length, 3);
@@ -322,18 +463,22 @@ SSLEncodeClientHello(SSLRecord *clientHello, SSLContext *ctx)
     {   memcpy(p, sessionIdentifier.data, sessionIDLen);
     }
     p += sessionIDLen;
-    p = SSLEncodeInt(p, 2*(ctx->numValidNonSSLv2Specs), 2);
+    p = SSLEncodeInt(p, 2*(ctx->numValidNonSSLv2Specs) + (sendScsv ? 2 : 0), 2);
     for (i = 0; i<ctx->numValidCipherSpecs; ++i) {
 		if(CIPHER_SUITE_IS_SSLv2(ctx->validCipherSpecs[i].cipherSpec)) {
 			continue;
 		}
-		sslLogNegotiateDebug("ssl3EncodeClientHello sending spec %x", 
-					(unsigned)ctx->validCipherSpecs[i].cipherSpec);		
+		sslLogNegotiateDebug("ssl3EncodeClientHello sending spec %x",
+					(unsigned)ctx->validCipherSpecs[i].cipherSpec);
         p = SSLEncodeInt(p, ctx->validCipherSpecs[i].cipherSpec, 2);
 	}
+    if (sendScsv) {
+        /* RFC 5746 §3.4: TLS_EMPTY_RENEGOTIATION_INFO_SCSV on initial handshake */
+        p = SSLEncodeInt(p, TLS_EMPTY_RENEGOTIATION_INFO_SCSV, 2);
+    }
     *p++ = 1;                               /* 1 byte long vector */
     *p++ = 0;                               /* null compression */
- 
+
 	if(totalExtenLen != 0) {
    		p = SSLEncodeInt(p, totalExtenLen, 2);
 	}
@@ -362,9 +507,9 @@ SSLEncodeClientHello(SSLRecord *clientHello, SSLContext *ctx)
 		p = SSLEncodeInt(p, len+2, 2);
 		p = SSLEncodeInt(p, len, 2);
 		for(dex=0; dex<ctx->ecdhNumCurves; dex++) {
-			sslEcdsaDebug("+++ adding supported curves %u to ClientHello", 
+			sslEcdsaDebug("+++ adding supported curves %u to ClientHello",
 				(unsigned)ctx->ecdhCurves[dex]);
-			p = SSLEncodeInt(p, ctx->ecdhCurves[dex], 2);	
+			p = SSLEncodeInt(p, ctx->ecdhCurves[dex], 2);
 		}
 	}
 	if(pointFormatLen) {
@@ -372,11 +517,11 @@ SSLEncodeClientHello(SSLRecord *clientHello, SSLContext *ctx)
 		p = SSLEncodeInt(p, SSL_HE_EC_PointFormats, 2);
 		p = SSLEncodeInt(p, 2, 2);
 		p = SSLEncodeInt(p, 1, 1);
-		p = SSLEncodeInt(p, SSL_PointFormatUncompressed, 1);	
+		p = SSLEncodeInt(p, SSL_PointFormatUncompressed, 1);
 	}
 	if(sigAlgsLen) {
 		/* signature_algorithms extension type = 0x000d */
-		p = SSLEncodeInt(p, 0x000d, 2);
+		p = SSLEncodeInt(p, SSL_HE_SignatureAlgorithms, 2);
 		/* extension data length = list_len(2) + 6 pairs * 2 = 14 */
 		p = SSLEncodeInt(p, 14, 2);
 		/* supported_signature_algs list length in bytes = 6 pairs * 2 = 12 */
@@ -390,6 +535,19 @@ SSLEncodeClientHello(SSLRecord *clientHello, SSLContext *ctx)
 		p = SSLEncodeInt(p, 5, 1); p = SSLEncodeInt(p, 3, 1);  /* SHA384+ECDSA */
 		p = SSLEncodeInt(p, 2, 1); p = SSLEncodeInt(p, 1, 1);  /* SHA1+RSA     */
 		sslEcdsaDebug("+++ added signature_algorithms to ClientHello");
+	}
+	if(emsExtLen) {
+		p = SSLEncodeInt(p, SSL_HE_ExtendedMasterSecret, 2);
+		p = SSLEncodeInt(p, 0, 2);
+	}
+	if(riExtLen) {
+		p = SSLEncodeInt(p, SSL_HE_RenegotiationInfo, 2);
+		p = SSLEncodeInt(p, 1 + ctx->clientVerifyDataLen, 2);
+		*p++ = ctx->clientVerifyDataLen;
+		if (ctx->clientVerifyDataLen > 0) {
+			memcpy(p, ctx->clientVerifyData, ctx->clientVerifyDataLen);
+			p += ctx->clientVerifyDataLen;
+		}
 	}
     assert(p == clientHello->contents.data + clientHello->contents.length);
     

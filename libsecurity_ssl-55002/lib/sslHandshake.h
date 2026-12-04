@@ -57,13 +57,27 @@ typedef enum
 	/* ECDSA, RFC 4492 */
 	SSL_HE_EllipticCurves  = 10,
 	SSL_HE_EC_PointFormats = 11,
-	
-	/* 
-	 * This one is suggested but not formally defined in 
+
+	/* TLS 1.2 signature_algorithms, RFC 5246 §7.4.1.4.1 */
+	SSL_HE_SignatureAlgorithms = 13,
+
+	/* Extended Master Secret, RFC 7627 */
+	SSL_HE_ExtendedMasterSecret = 0x0017,
+
+	/*
+	 * This one is suggested but not formally defined in
 	 * I.D.salowey-tls-ticket-07
 	 */
-	SSL_HE_SessionTicket = 35
+	SSL_HE_SessionTicket = 35,
+
+	/* Renegotiation Indication, RFC 5746 */
+	SSL_HE_RenegotiationInfo = 0xFF01
 } SSLHelloExtensionType;
+
+/* RFC 5746 / RFC 7627 constants */
+#define TLS_EMPTY_RENEGOTIATION_INFO_SCSV   0x00FF
+#define SSL_MAX_VERIFY_DATA_LEN             36      /* 36 for SSLv3, 12 for TLS 1.0-1.2 */
+#define SSL_SESSION_FLAG_EMS                0x0001
 
 /* SSL_HE_ServerName NameType values */
 typedef enum 

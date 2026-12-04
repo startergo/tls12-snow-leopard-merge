@@ -343,6 +343,15 @@ struct SSLContext
 											 * thus which transcript hash Finished needs) is
 											 * not known until ServerHello. APPENDED AT END
 											 * to keep all prior field offsets stable. */
+	/* RFC 7627 (EMS) / RFC 5746 (secure renegotiation) — APPENDED AT END. */
+	Boolean				emsRequested;
+	Boolean				emsNegotiated;
+	Boolean				secureRenegotiation;
+	Boolean				initialHandshakeDone;
+	UInt8				clientVerifyData[SSL_MAX_VERIFY_DATA_LEN];
+	UInt8				clientVerifyDataLen;
+	UInt8				serverVerifyData[SSL_MAX_VERIFY_DATA_LEN];
+	UInt8				serverVerifyDataLen;
 };
 
 OSStatus SSLUpdateNegotiatedClientAuthType(SSLContextRef ctx);

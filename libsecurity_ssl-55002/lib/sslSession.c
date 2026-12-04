@@ -81,7 +81,7 @@ SSLAddSessionData(const SSLContext *ctx)
     session->cipherSuite = ctx->selectedCipher;
     memcpy(session->masterSecret, ctx->masterSecret, 48);
     session->certCount = certCount;
-    session->padding = 0;
+    session->padding = (UInt16)(ctx->emsNegotiated ? SSL_SESSION_FLAG_EMS : 0);
 	
     certDest = session->certs;
     cert = ctx->peerCert;
@@ -151,13 +151,31 @@ SSLRetrieveSessionID(
  */
 OSStatus
 SSLRetrieveSessionProtocolVersion(
-		const SSLBuffer sessionData, 
-		SSLProtocolVersion *version, 
+		const SSLBuffer sessionData,
+		SSLProtocolVersion *version,
 		const SSLContext *ctx)
 {   ResumableSession    *session;
-    
+
     session = (ResumableSession*) sessionData.data;
     *version = session->protocolVersion;
+    return noErr;
+}
+
+OSStatus
+SSLRetrieveSessionEMS(
+		const SSLBuffer sessionData,
+		Boolean *ems,
+		const SSLContext *ctx)
+{   const ResumableSession *session;
+
+    (void)ctx;
+    if (ems == NULL)
+        return paramErr;
+    if (sessionData.data == NULL ||
+        sessionData.length < offsetof(ResumableSession, certs))
+        return errSSLProtocol;
+    session = (const ResumableSession *)sessionData.data;
+    *ems = ((session->padding & SSL_SESSION_FLAG_EMS) != 0) ? true : false;
     return noErr;
 }
 

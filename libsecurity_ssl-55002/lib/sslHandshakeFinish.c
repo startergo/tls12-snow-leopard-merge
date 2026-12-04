@@ -88,9 +88,20 @@ SSLEncodeFinishedMessage(SSLRecord *finished, SSLContext *ctx)
     if ((err = CloneHashState(&SSLHashMD5, &ctx->md5State, &md5MsgState, ctx)) != 0)
         goto fail;
     isServerMsg = (ctx->protocolSide == SSL_ServerSide) ? true : false;
-    if ((err = ctx->sslTslCalls->computeFinishedMac(ctx, finishedMsg, 
+    if ((err = ctx->sslTslCalls->computeFinishedMac(ctx, finishedMsg,
 			shaMsgState, md5MsgState, isServerMsg)) != 0)
-        goto fail;  
+        goto fail;
+    if (finishedSize > SSL_MAX_VERIFY_DATA_LEN) {
+        err = errSSLInternal;
+        goto fail;
+    }
+    if (isServerMsg) {
+        memcpy(ctx->serverVerifyData, finishedMsg.data, finishedSize);
+        ctx->serverVerifyDataLen = (UInt8)finishedSize;
+    } else {
+        memcpy(ctx->clientVerifyData, finishedMsg.data, finishedSize);
+        ctx->clientVerifyDataLen = (UInt8)finishedSize;
+    }
     
 fail:
     SSLFreeBuffer(&shaMsgState, ctx);
@@ -142,10 +153,21 @@ SSLProcessFinished(SSLBuffer message, SSLContext *ctx)
         goto fail;
 
     if (memcmp(expectedFinished.data, message.data, finishedSize) != 0)
-    {  
+    {
    		sslErrorLog("SSLProcessFinished: memcmp failure\n");
    	 	err = errSSLProtocol;
         goto fail;
+    }
+    if (finishedSize > SSL_MAX_VERIFY_DATA_LEN) {
+        err = errSSLInternal;
+        goto fail;
+    }
+    if (isServerMsg) {
+        memcpy(ctx->serverVerifyData, message.data, finishedSize);
+        ctx->serverVerifyDataLen = (UInt8)finishedSize;
+    } else {
+        memcpy(ctx->clientVerifyData, message.data, finishedSize);
+        ctx->clientVerifyDataLen = (UInt8)finishedSize;
     }
     
 fail:

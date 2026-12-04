@@ -24,6 +24,8 @@
 /* ─── PRF label strings ─────────────────────────────────────────────── */
 #define PLS12_MASTER_SECRET             "master secret"
 #define PLS12_MASTER_SECRET_LEN         13
+#define PLS12_EXTENDED_MASTER_SECRET    "extended master secret"
+#define PLS12_EXTENDED_MASTER_SECRET_LEN 22
 #define PLS12_KEY_EXPAND                "key expansion"
 #define PLS12_KEY_EXPAND_LEN            13
 #define PLS12_CLIENT_FINISH             "client finished"
@@ -362,7 +364,15 @@ OSStatus tls12WriteRecord(SSLRecord rec, SSLContext *ctx)
         if (err) goto fail;
     }
 
-    /* Full encrypted payload: explicitIV + plaintext + MAC + padding */
+    /* Full encrypted payload: explicitIV + plaintext + MAC + padding.
+     *
+     * CBC construction (self-consistent with tls12DecryptRecord): the explicit
+     * IV block is itself encrypted, E(IV || chain). The peer takes whatever
+     * lands in the first block as its IV, and that same block is our chaining
+     * value for the first plaintext block, so decryption yields the right
+     * plaintext either way. Do NOT "fix" this to encrypt from after the IV
+     * without also resetting the cryptor's CBC state to the sent IV -- and
+     * leave tls12DecryptRecord symmetric. */
     payload.data   = out->data + 5;
     payload.length = payloadSize;
 
@@ -511,7 +521,10 @@ static OSStatus tls12DecryptRecord(
     content.length = payload->length - ctx->readCipher.macRef->hash->digestSize;
 
     if (blockSize > 0) {
-        /* TLS 1.1/1.2: strip explicit IV */
+        /* TLS 1.1/1.2: strip explicit IV. Symmetric with tls12WriteRecord: the
+         * first ciphertext block was E(IV || chain) and decrypts to garbage
+         * that we discard; every following block decrypts correctly because CBC
+         * chains on ciphertext, and the "IV" block IS the previous ciphertext. */
         if (ctx->negProtocolVersion >= TLS_Version_1_1) {
             if (payload->length < (size_t)(blockSize + 1 +
                     ctx->readCipher.macRef->hash->digestSize)) {
@@ -541,10 +554,7 @@ static OSStatus tls12DecryptRecord(
     }
 
     if (ctx->readCipher.macRef->hash->digestSize > 0) {
-        /* MAC immediately follows the content. content.data already includes
-         * the explicit-IV shift, so the MAC pointer must be relative to
-         * content.data, NOT payload->data (which would land blockSize bytes
-         * short, inside the ciphertext, and fail verification). */
+        /* MAC immediately follows the content. */
         if ((err = SSLVerifyMac(type, &content,
                  content.data + content.length, ctx)) != 0) {
             SSLFatalSessionAlert(SSL_AlertBadRecordMac, ctx);
@@ -688,6 +698,39 @@ static OSStatus tls12GenerateExportKeyAndIv(
 
 static OSStatus tls12GenerateMasterSecret(SSLContext *ctx)
 {
+    if (ctx->emsNegotiated) {
+        /* RFC 7627 §4: master_secret = PRF(pre_master_secret,
+         * "extended master secret", session_hash)[0..47], where session_hash
+         * uses the negotiated suite's PRF hash (SHA-256 or SHA-384) over
+         * ClientHello .. ClientKeyExchange (already hashed by caller). */
+        unsigned char        sessionHash[SSL_MAX_DIGEST_LEN];
+        SSLBuffer            hashClone = {0, NULL};
+        SSLBuffer            digBuf;
+        const HashReference *hashRef   = tls12FinishedHash(ctx);
+        SSLBuffer           *hashState = tls12FinishedState(ctx);
+        unsigned             digestLen = tls12FinishedDigestLen(ctx);
+        OSStatus             serr;
+
+        if (hashState == NULL || hashState->data == NULL) {
+            return errSSLInternal;
+        }
+        serr = CloneHashState(hashRef, hashState, &hashClone, ctx);
+        if (serr) return serr;
+        digBuf.data   = sessionHash;
+        digBuf.length = digestLen;
+        serr = hashRef->final(&hashClone, &digBuf);
+        SSLFreeBuffer(&hashClone, ctx);
+        if (!serr) {
+            serr = tls12_PRF(ctx,
+                ctx->preMasterSecret.data, ctx->preMasterSecret.length,
+                PLS12_EXTENDED_MASTER_SECRET, PLS12_EXTENDED_MASTER_SECRET_LEN,
+                sessionHash, digestLen,
+                ctx->masterSecret, SSL_MASTER_SECRET_SIZE);
+        }
+        memset(sessionHash, 0, sizeof(sessionHash));
+        return serr;
+    }
+
     unsigned char randBuf[2 * SSL_CLIENT_SRVR_RAND_SIZE];
     memmove(randBuf, ctx->clientRandom, SSL_CLIENT_SRVR_RAND_SIZE);
     memmove(randBuf + SSL_CLIENT_SRVR_RAND_SIZE, ctx->serverRandom, SSL_CLIENT_SRVR_RAND_SIZE);
