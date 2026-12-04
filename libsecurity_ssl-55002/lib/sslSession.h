@@ -41,8 +41,12 @@ OSStatus SSLRetrieveSessionID(
 	SSLBuffer *identifier, 
 	const SSLContext *ctx);
 OSStatus SSLRetrieveSessionProtocolVersion(
-	const SSLBuffer sessionData, 
-	SSLProtocolVersion *version, 
+	const SSLBuffer sessionData,
+	SSLProtocolVersion *version,
+	const SSLContext *ctx);
+OSStatus SSLRetrieveSessionEMS(
+	const SSLBuffer sessionData,
+	Boolean *ems,
 	const SSLContext *ctx);
 OSStatus SSLInstallSessionFromData(
 	const SSLBuffer sessionData, 

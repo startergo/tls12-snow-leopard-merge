@@ -40,11 +40,10 @@
  * that this might result in a loop (since sending an alert causes ssl3WriteRecord
  * to be called).
  *
- * As far as I can tell, we can use this same routine for SSLv3 and TLSv1, as long 
- * as we're not trying to use the "variable length padding" feature of TLSv1.
- * OpenSSL doesn't use that feature; for now, neither will we. Thus this routine
- * is used for the SslTlsCallouts.writeRecord function for SSLv3, TLS1.0, and TLS1.1.
- * TLS 1.2 uses tls12WriteRecord (in tls12Callouts.c) which prepends an explicit IV.
+ * Used for Ssl3Callouts.writeRecord (SSLv3 and pre-cipher handshake records).
+ * TLS 1.0, TLS 1.1, and TLS 1.2 route through tls12WriteRecord (in
+ * tls12Callouts.c), which omits the explicit IV for TLS 1.0 and prepends the
+ * RFC 4346/5246 §6.2.3.2 explicit IV for TLS 1.1/1.2 CBC records.
  */
 OSStatus ssl3WriteRecord(
 	SSLRecord rec, 

@@ -23,8 +23,9 @@
  *
  * SECURITY: This does not weaken validation. libcrypto's X509_verify_cert does
  * full signature + validity-period + chain-to-trusted-anchor checking
- * independently; we additionally enforce hostname (SAN dNSName, wildcard-aware)
- * against ctx->peerDomainName. A chain that is genuinely invalid still fails.
+ * independently; we additionally enforce hostname/IP identity (SAN dNSName
+ * wildcard-aware for DNS hosts, SAN iPAddress for IPv4/IPv6 literals) against
+ * ctx->peerDomainName. A chain that is genuinely invalid still fails.
  * We only substitute a *working* validator (libcrypto, EC-capable) for the
  * *broken* one (CSSM TP, EC-incapable) for the single specific error the TP
  * raises when it cannot parse a modern cert.
@@ -38,8 +39,12 @@
 #include <dlfcn.h>
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <ctype.h>
 #include <pthread.h>
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <netdb.h>
 
 #define LIBCRYPTO_PATH   "/usr/lib/libcrypto.0.9.8.dylib"
 #define ANCHOR_BUNDLE    "/usr/local/SecurityPieces/ssl_anchors.pem"
@@ -250,52 +255,112 @@ static int hostname_matches(const char *pattern, size_t plen,
     return 0;
 }
 
-/*
- * Scan a subjectAltName extension's raw DER for dNSName (context tag [2],
- * 0x82) entries and test each against host. Returns 1 on match.
- * SAN DER = SEQUENCE { GeneralName ... }; GeneralName dNSName = [2] IA5String,
- * i.e. primitive context tag 0x82, then length, then the ASCII bytes.
- * We do a flat scan for 0x82 <len> <bytes> which is sufficient for dNSName
- * (dNSName is primitive; other GeneralName forms we skip).
- */
-static int san_der_matches_host(const unsigned char *der, int derlen,
-                                const char *host, size_t hlen)
+/* Parse a textual IPv4/IPv6 address into its 4/16-byte binary form.
+ * Returns address family (AF_INET / AF_INET6) or 0 if `host` is not an IP. */
+static int host_to_ip(const char *host, size_t hlen, unsigned char *out, size_t out_sz)
 {
-    int i = 0;
-    /* Expect outer SEQUENCE; skip its tag+len to get to the elements, but a
-     * flat scan for 0x82 is robust because dNSName primitive tag 0x82 won't
-     * collide with SEQUENCE(0x30)/other constructed tags at element starts. */
-    while (i + 2 <= derlen) {
-        unsigned char tag = der[i];
-        int len;
-        int lenbytes = 0;
-        if (i + 1 >= derlen) break;
-        if ((der[i+1] & 0x80) == 0) {
-            len = der[i+1];
-            lenbytes = 1;
-        } else {
-            int nb = der[i+1] & 0x7f;
-            int k;
-            if (nb < 1 || nb > 3 || i + 2 + nb > derlen) { i++; continue; }
-            len = 0;
-            for (k = 0; k < nb; k++) len = (len << 8) | der[i+2+k];
-            lenbytes = 1 + nb;
+    char buf[64];
+    struct addrinfo hints, *res = NULL;
+    int rc;
+
+    if (hlen == 0 || hlen >= sizeof(buf) || out_sz < 16) return 0;
+    memcpy(buf, host, hlen);
+    buf[hlen] = '\0';
+    /* AI_NUMERICHOST makes getaddrinfo skip DNS lookup for non-IP hosts. */
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_flags = AI_NUMERICHOST;
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    rc = getaddrinfo(buf, NULL, &hints, &res);
+    if (rc != 0 || res == NULL) return 0;
+    if (res->ai_family == AF_INET && res->ai_addrlen >= (socklen_t)sizeof(struct sockaddr_in)) {
+        memcpy(out, &((const struct sockaddr_in *)res->ai_addr)->sin_addr, 4);
+    } else if (res->ai_family == AF_INET6 && res->ai_addrlen >= (socklen_t)sizeof(struct sockaddr_in6)) {
+        memcpy(out, &((const struct sockaddr_in6 *)res->ai_addr)->sin6_addr, 16);
+    } else {
+        freeaddrinfo(res);
+        return 0;
+    }
+    rc = res->ai_family;
+    freeaddrinfo(res);
+    return rc;
+}
+
+static int read_der_tlv(const unsigned char *der, int end, int pos,
+                        unsigned char *tag_out, int *val_off_out, int *val_len_out)
+{
+    int len, lenbytes;
+    if (pos + 2 > end) return -1;
+    *tag_out = der[pos];
+    if ((der[pos + 1] & 0x80) == 0) {
+        len = der[pos + 1];
+        lenbytes = 1;
+    } else {
+        int nb = der[pos + 1] & 0x7f;
+        int k;
+        if (nb < 1 || nb > 3 || pos + 2 + nb > end) return -1;
+        len = 0;
+        for (k = 0; k < nb; k++) len = (len << 8) | der[pos + 2 + k];
+        lenbytes = 1 + nb;
+    }
+    if (len < 0 || pos + 1 + lenbytes + len > end) return -1;
+    *val_off_out = pos + 1 + lenbytes;
+    *val_len_out = len;
+    return 0;
+}
+
+/*
+ * Match a subjectAltName extension's raw DER (GeneralNames ::= SEQUENCE OF
+ * GeneralName) against `host`:
+ *   - IPv4/IPv6 literals match direct-child iPAddress entries (tag 0x87,
+ *     4 or 16 raw bytes).
+ *   - DNS hostnames match direct-child dNSName entries (tag 0x82, case-
+ *     insensitive with a single leading wildcard).
+ * Only direct children of the outer GeneralNames SEQUENCE are inspected;
+ * constructed GeneralName forms such as otherName (0xa0) or directoryName
+ * (0xa4) are skipped as opaque elements so nested 0x82/0x87 bytes cannot
+ * spoof a match. Shared with tls12_trusteval.c across the framework link
+ * (same cross-archive linkage pattern as tls12_libcrypto_handle).
+ */
+int tls12_san_der_matches_host(const unsigned char *der, int derlen,
+                               const char *host, size_t hlen)
+{
+    unsigned char seq_tag;
+    int pos, seq_end, seq_len;
+    unsigned char ipbuf[16];
+    int ipfam;
+    size_t iplen = 0;
+
+    if (!der || derlen < 2 || !host || hlen == 0) return 0;
+
+    /* Unwrap the single outer GeneralNames SEQUENCE (tag 0x30). */
+    if (read_der_tlv(der, derlen, 0, &seq_tag, &pos, &seq_len) != 0 ||
+        seq_tag != 0x30) {
+        return 0;
+    }
+    seq_end = pos + seq_len;
+
+    ipfam = host_to_ip(host, hlen, ipbuf, sizeof(ipbuf));
+    if (ipfam == AF_INET)       iplen = 4;
+    else if (ipfam == AF_INET6) iplen = 16;
+
+    /* Walk direct GeneralName children only -- never descend into constructed
+     * alternatives (e.g. otherName 0xa0). */
+    while (pos < seq_end) {
+        unsigned char tag;
+        int off, len;
+        if (read_der_tlv(der, seq_end, pos, &tag, &off, &len) != 0) {
+            return 0;
         }
-        if (tag == 0x82) {
-            int off = i + 1 + lenbytes;
-            if (off + len <= derlen && len > 0) {
-                if (hostname_matches((const char *)(der + off), (size_t)len,
-                                     host, hlen))
-                    return 1;
-            }
-            i = i + 1 + lenbytes + (len > 0 ? len : 0);
-        } else if (tag == 0x30 || tag == 0xa0) {
-            /* constructed: descend into contents */
-            i = i + 1 + lenbytes;
-        } else {
-            /* primitive we don't care about: skip over it */
-            i = i + 1 + lenbytes + (len > 0 ? len : 0);
+        if (tag == 0x87 && iplen > 0) {
+            if ((size_t)len == iplen && memcmp(der + off, ipbuf, iplen) == 0)
+                return 1;
+        } else if (tag == 0x82 && iplen == 0) {
+            if (len > 0 && hostname_matches((const char *)(der + off), (size_t)len,
+                                            host, hlen))
+                return 1;
         }
+        pos = off + len;
     }
     return 0;
 }
@@ -344,6 +409,8 @@ typedef void  (*EC_KEY_free_fn)(void *eckey);
 typedef int   (*ECDSA_verify_fn)(int type, const unsigned char *dgst, int dgstlen,
                                  const unsigned char *sig, int siglen, void *eckey);
 typedef int   (*OBJ_obj2nid_fn)(const void *obj);
+typedef int   (*X509_check_ca_fn)(void *x);
+typedef int   (*X509_check_issued_fn)(void *issuer, void *subject);
 /* validity-period check: X509_verify_cert may bail at err 7 BEFORE it checks
  * notBefore/notAfter on every cert, so the manual ECDSA path must check dates
  * itself or it would be weaker than the validator it stands in for. */
@@ -432,19 +499,21 @@ static int tls12_cert_time_ok(void *h, void *x)
  */
 static int tls12_verify_ecdsa_sha2(void *h, void *subject, void *issuer)
 {
-    i2d_X509_CINF_fn        pi2d_cinf = (i2d_X509_CINF_fn)dlsym(h, "i2d_X509_CINF");
-    X509_get_pubkey_ec_fn   pGetPub   = (X509_get_pubkey_ec_fn)dlsym(h, "X509_get_pubkey");
-    EVP_PKEY_free_ec_fn     pPkeyFree = (EVP_PKEY_free_ec_fn)dlsym(h, "EVP_PKEY_free");
-    EVP_PKEY_get1_EC_KEY_fn pGetEC    = (EVP_PKEY_get1_EC_KEY_fn)dlsym(h, "EVP_PKEY_get1_EC_KEY");
-    EC_KEY_free_fn          pECFree   = (EC_KEY_free_fn)dlsym(h, "EC_KEY_free");
-    ECDSA_verify_fn         pECDSAver = (ECDSA_verify_fn)dlsym(h, "ECDSA_verify");
-    OBJ_obj2nid_fn          pObj2nid  = (OBJ_obj2nid_fn)dlsym(h, "OBJ_obj2nid");
-    ASN1_STRING_data_fn     pStrData  = (ASN1_STRING_data_fn)dlsym(h, "ASN1_STRING_data");
-    ASN1_STRING_length_fn   pStrLen   = (ASN1_STRING_length_fn)dlsym(h, "ASN1_STRING_length");
+    i2d_X509_CINF_fn        pi2d_cinf    = (i2d_X509_CINF_fn)dlsym(h, "i2d_X509_CINF");
+    X509_get_pubkey_ec_fn   pGetPub      = (X509_get_pubkey_ec_fn)dlsym(h, "X509_get_pubkey");
+    EVP_PKEY_free_ec_fn     pPkeyFree    = (EVP_PKEY_free_ec_fn)dlsym(h, "EVP_PKEY_free");
+    EVP_PKEY_get1_EC_KEY_fn pGetEC       = (EVP_PKEY_get1_EC_KEY_fn)dlsym(h, "EVP_PKEY_get1_EC_KEY");
+    EC_KEY_free_fn          pECFree      = (EC_KEY_free_fn)dlsym(h, "EC_KEY_free");
+    ECDSA_verify_fn         pECDSAver    = (ECDSA_verify_fn)dlsym(h, "ECDSA_verify");
+    OBJ_obj2nid_fn          pObj2nid     = (OBJ_obj2nid_fn)dlsym(h, "OBJ_obj2nid");
+    ASN1_STRING_data_fn     pStrData     = (ASN1_STRING_data_fn)dlsym(h, "ASN1_STRING_data");
+    ASN1_STRING_length_fn   pStrLen      = (ASN1_STRING_length_fn)dlsym(h, "ASN1_STRING_length");
+    X509_check_ca_fn        pCheckCA     = (X509_check_ca_fn)dlsym(h, "X509_check_ca");
+    X509_check_issued_fn    pCheckIssued = (X509_check_issued_fn)dlsym(h, "X509_check_issued");
 
     if (!pi2d_cinf || !pGetPub || !pPkeyFree || !pGetEC || !pECFree ||
-        !pECDSAver || !pObj2nid || !pStrData || !pStrLen)
-        return 0;   /* can't do it -- fall back to the normal path */
+        !pECDSAver || !pObj2nid || !pStrData || !pStrLen || !pCheckCA || !pCheckIssued)
+        return -1;  /* fail closed if verification primitives unavailable */
 
     struct tls12_x509_head *sx = (struct tls12_x509_head *)subject;
     if (!sx || !sx->cert_info || !sx->sig_alg || !sx->signature) return 0;
@@ -461,6 +530,12 @@ static int tls12_verify_ecdsa_sha2(void *h, void *subject, void *issuer)
         case NID_ecdsa_with_SHA512: mdlen = CC_SHA512_DIGEST_LENGTH; break;
         default:
             return 0;   /* not ECDSA-SHA2: RSA/SHA1 paths work natively */
+    }
+
+    /* RFC 5280 issuer and CA constraints: an ordinary end-entity leaf key
+     * MUST NOT be treated as a CA issuer even if it signed subject. */
+    if (pCheckCA(issuer) <= 0 || pCheckIssued(issuer, subject) != 0) {
+        return -1;
     }
 
     /* re-encode the TBSCertificate: exactly the bytes the signature covers */
@@ -577,6 +652,7 @@ OSStatus sslVerifyCertChainOpenSSL(SSLContext *ctx,
 
     if (!pd2i_X509 || !pX509_free || !pStore_new || !pStore_free || !pStore_add ||
         !pCtx_new || !pCtx_free || !pCtx_init || !pVerify || !pCtx_geterr ||
+        !psk_new || !psk_push || !psk_free ||
         !pBIO_new_file || !pBIO_free ||
         !pPEM_read || !pExtByNID || !pGetExt || !pExtData || !pStrData || !pStrLen ||
         !pSkNum || !pSkValue || !pGetChain) {
@@ -595,36 +671,42 @@ OSStatus sslVerifyCertChainOpenSSL(SSLContext *ctx,
     void *owned[64];
     int  nowned = 0;
 
-    /* ---- 1. parse the chain. The SSLCertificate list from SecureTransport is
-     * ordered leaf-FIRST (as received in the TLS Certificate message): head =
-     * end-entity leaf, subsequent entries = intermediates / cross-cert. So the
-     * leaf is the HEAD of the list, not the tail. ---- */
-    /* intermediates collected here, added to the STORE (not an sk stack) */
-    void *intermediates[62];
+    /* ---- 1. parse the chain. SSLProcessCertificate prepends each received
+     * cert onto ctx->peerCert, so the list is ROOT-FIRST and the TAIL is the
+     * actual handshake leaf (the first cert sent on the wire, whose key
+     * sslCert.c / sslKeyExchange.c use for SKE/RSA verification). ---- */
+    void *intermediates[63];
     int   nInter = 0;
     {
-        const SSLCertificate *c = certChain;
+        const SSLCertificate *c;
         int idx = 0;
         for (c = certChain; c != NULL; c = c->next, idx++) {
             const unsigned char *p = (const unsigned char *)c->derCert.data;
-            void *x = pd2i_X509(NULL, &p, (long)c->derCert.length);
+            void *x;
+            if (nowned >= 64) {
+                sslErrorLog("sslVerifyCertChainOpenSSL: cert chain exceeds 64 certs\n");
+                goto done;
+            }
+            x = pd2i_X509(NULL, &p, (long)c->derCert.length);
             if (!x) {
                 sslErrorLog("sslVerifyCertChainOpenSSL: d2i_X509 failed at idx %d\n", idx);
                 goto done;
             }
-            if (nowned < 64) owned[nowned++] = x;
-            if (idx == 0) {
-                leafX = x;                 /* leaf = head of the list */
-            } else if (nInter < 62) {
-                intermediates[nInter++] = x;   /* intermediate / cross-cert */
-            }
-            sslErrorLog("sslVerifyCertChainOpenSSL: chain[%d] parsed%s\n",
-                        idx, (idx == 0 ? " (LEAF)" : ""));
+            owned[nowned++] = x;
         }
-        if (!leafX) goto done;
+        if (nowned == 0) goto done;
+        leafX = owned[nowned - 1];   /* tail = handshake leaf */
+        {
+            int i;
+            for (i = 0; i < nowned - 1; i++) {
+                intermediates[nInter++] = owned[i];
+            }
+        }
+        sslErrorLog("sslVerifyCertChainOpenSSL: parsed %d cert(s) (tail idx %d is handshake leaf)\n",
+                    nowned, nowned - 1);
     }
 
-    /* ---- 2. build the trust store from the anchor PEM bundle ---- */
+    /* ---- 2. build the trust store from the anchor PEM bundle ONLY ---- */
     store = pStore_new();
     if (!store) goto done;
 
@@ -648,20 +730,22 @@ OSStatus sslVerifyCertChainOpenSSL(SSLContext *ctx,
         sslErrorLog("sslVerifyCertChainOpenSSL: loaded %d anchors\n", added);
     }
 
-    /* add the intermediates to the SAME store so X509_verify_cert can find them
-     * as issuers (avoids relying on the untrusted STACK_OF ABI). */
+    /* Pass peer intermediates on the untrusted stack (NOT into the trust store,
+     * where membership alone grants trust). */
+    untrusted = psk_new();
+    if (!untrusted) goto done;
     {
         int i;
         for (i = 0; i < nInter; i++) {
-            pStore_add(store, intermediates[i]);
+            psk_push(untrusted, intermediates[i]);
         }
-        sslErrorLog("sslVerifyCertChainOpenSSL: added %d intermediates to store\n", nInter);
+        sslErrorLog("sslVerifyCertChainOpenSSL: queued %d untrusted intermediates\n", nInter);
     }
 
     /* ---- 3. verify the chain ---- */
     sctx = pCtx_new();
     if (!sctx) goto done;
-    if (!pCtx_init(sctx, store, leafX, NULL)) goto done;  /* intermediates are in the store */
+    if (!pCtx_init(sctx, store, leafX, untrusted)) goto done;
 
     {
         int vr = pVerify(sctx);
@@ -749,58 +833,15 @@ OSStatus sslVerifyCertChainOpenSSL(SSLContext *ctx,
                     }
                 }
 
-                /* validity window on EVERY cert we are vouching for:
-                 * X509_verify_cert aborted at err 7 and may not have reached
-                 * its own date checks, so do them here. */
-                if (ok) {
-                    for (i = 0; i < nall; i++) {
-                        if (!tls12_cert_time_ok(h, all[i])) {
-                            sslErrorLog("sslVerifyCertChainOpenSSL: cert %d outside "
-                                        "validity window -- rejecting\n", i);
-                            ok = 0;
-                            break;
-                        }
-                    }
-                }
-
-                /* every unverified cert must chain to a trusted anchor. The
-                 * anchor check uses a PURE anchor store (bundle only, no peer
-                 * intermediates) plus the other peer certs on the untrusted
-                 * stack: the main verify store holds the peer intermediates
-                 * too, and a cert present in the store is trusted by
-                 * membership alone -- anchoring against it would let a
-                 * server-supplied self-signed top vouch for itself. RSA links
-                 * on the anchor path are verified natively by libcrypto. */
+                /* Check which unverified certs chain to a trusted anchor using
+                 * the pure anchor-only store (already populated above) plus
+                 * the other peer certs on the untrusted stack. */
                 if (ok && ecLinks > 0) {
-                    void *anchorStore = pStore_new();
-                    int anchored = 0;
+                    int anyAnchored = 0;
+                    int topAnchored[64];
                     int ui;
-                    /* Anchoring can only proceed with a populated anchor-only
-                     * store. If the bundle cannot be opened or yields no
-                     * anchors, fail the phase outright: running per-cert
-                     * checks against an empty store "worked" (everything
-                     * failed) but produced misleading diagnostics. */
-                    if (anchorStore) {
-                        void *abio2 = pBIO_new_file(ANCHOR_BUNDLE, "r");
-                        if (!abio2) {
-                            sslErrorLog("sslVerifyCertChainOpenSSL: cannot open anchor "
-                                        "bundle " ANCHOR_BUNDLE " for anchoring\n");
-                        } else {
-                            int aadded = 0;
-                            void *ax;
-                            while ((ax = pPEM_read(abio2, NULL, NULL, NULL)) != NULL) {
-                                if (pStore_add(anchorStore, ax)) aadded++;
-                                pX509_free(ax);
-                            }
-                            pBIO_free(abio2);
-                            if (aadded == 0)
-                                sslErrorLog("sslVerifyCertChainOpenSSL: no anchors loaded "
-                                            "for anchoring\n");
-                            else
-                                anchored = 1;
-                        }
-                    }
-                    for (ui = 0; ui < unver && anchored; ui++) {
+                    for (ui = 0; ui < unver; ui++) topAnchored[ui] = 0;
+                    for (ui = 0; ui < unver; ui++) {
                         void *uCert = all[unverIdx[ui]];
                         void *uctx = pCtx_new();
                         void *usk = psk_new();
@@ -810,7 +851,7 @@ OSStatus sslVerifyCertChainOpenSSL(SSLContext *ctx,
                             for (k = 0; k < nall; k++)
                                 if (k != unverIdx[ui]) psk_push(usk, all[k]);
                         }
-                        if (uctx && pCtx_init(uctx, anchorStore, uCert, usk)) {
+                        if (uctx && pCtx_init(uctx, store, uCert, usk)) {
                             int tvr = pVerify(uctx);
                             int terr = pCtx_geterr(uctx);
                             if (tvr == 1) {
@@ -857,9 +898,11 @@ OSStatus sslVerifyCertChainOpenSSL(SSLContext *ctx,
                                     if (depth + 1 < cn) {
                                         void *issr = pSkValue(chn, depth + 1);
                                         if (tls12_peer_index(issr, all, nall) < 0 &&
+                                            tls12_cert_time_ok(h, issr) &&
                                             tls12_verify_ecdsa_sha2(h, subj, issr) == 1)
                                             uOk = 1;
-                                    } else if (tls12_peer_index(subj, all, nall) < 0) {
+                                    } else if (tls12_peer_index(subj, all, nall) < 0 &&
+                                               tls12_cert_time_ok(h, subj)) {
                                         /* terminal link is the store anchor's
                                          * own ECDSA self-signature */
                                         uOk = 1;
@@ -869,9 +912,10 @@ OSStatus sslVerifyCertChainOpenSSL(SSLContext *ctx,
                                         if (abio) {
                                             void *ax;
                                             while ((ax = pPEM_read(abio, NULL, NULL, NULL)) != NULL) {
-                                                int r = tls12_verify_ecdsa_sha2(h, subj, ax);
+                                                int r = (tls12_cert_time_ok(h, ax) &&
+                                                         tls12_verify_ecdsa_sha2(h, subj, ax) == 1);
                                                 pX509_free(ax);
-                                                if (r == 1) { uOk = 1; break; }
+                                                if (r) { uOk = 1; break; }
                                             }
                                             pBIO_free(abio);
                                         }
@@ -884,72 +928,56 @@ OSStatus sslVerifyCertChainOpenSSL(SSLContext *ctx,
                         if (uOk) {
                             sslErrorLog("sslVerifyCertChainOpenSSL: cert %d anchored\n",
                                         unverIdx[ui]);
+                            topAnchored[ui] = 1;
+                            anyAnchored = 1;
                         } else {
                             sslErrorLog("sslVerifyCertChainOpenSSL: cert %d does not "
                                         "reach a trusted anchor\n", unverIdx[ui]);
-                            anchored = 0;
                         }
                     }
-                    if (anchorStore) pStore_free(anchorStore);
-                    if (anchored) {
-                        /* Connectivity: every cert must be reachable from the
-                         * LEAF by following issuer edges. The pairwise pass
-                         * alone would let a set containing a detached attacker
-                         * cycle (two certs that sign each other) pass as
-                         * "verified" while an unrelated, legitimately
-                         * anchored cert satisfies the top checks; leaf-to-top
-                         * reachability kills that and any decoy tail with it.
-                         * The leaf is the cert whose SAN matches the hostname
-                         * we are connected to -- list order is not reliable
-                         * (see the ordering notes above). */
-                        int root = -1, ci, head = 0, tail = 0;
+                    if (anyAnchored) {
+                        /* Connectivity (RFC 5280 leaf-to-anchor path): MUST
+                         * start strictly at the handshake leaf (all[0] == leafX,
+                         * tail of ctx->peerCert), NEVER an arbitrary SAN-matching
+                         * cert in the peer bag. Starting from all[0] binds the
+                         * TLS handshake key to the anchored chain; requiring
+                         * time validity on every traversed node guarantees the
+                         * full leaf-to-anchor path is valid. */
+                        int root = 0, ci, head = 0, tail = 0;
                         int queue[64], seen[64];
+                        int leafReachedAnchor = 0;
                         for (ci = 0; ci < nall; ci++) seen[ci] = 0;
-                        for (ci = 0; ci < nall && root < 0; ci++) {
-                            int idx = pExtByNID(all[ci], NID_subject_alt_name, -1);
-                            void *ext = idx >= 0 ? pGetExt(all[ci], idx) : NULL;
-                            void *os = ext ? pExtData(ext) : NULL;
-                            const unsigned char *der = os ? pStrData(os) : NULL;
-                            int derlen = os ? pStrLen(os) : 0;
-                            if (der && derlen > 0 && ctx->peerDomainName &&
-                                ctx->peerDomainNameLen > 0 &&
-                                san_der_matches_host(der, derlen,
-                                    ctx->peerDomainName, ctx->peerDomainNameLen))
-                                root = ci;
-                        }
-                        if (root < 0) {
-                            sslErrorLog("sslVerifyCertChainOpenSSL: no cert SAN matches "
-                                        "the peer hostname -- cannot locate leaf\n");
-                            result = errSSLXCertChainInvalid;
-                        } else {
+                        if (tls12_cert_time_ok(h, all[root])) {
                             queue[tail++] = root;
                             seen[root] = 1;
-                            while (head < tail) {
-                                uint64_t bits = issuerBits[queue[head++]];
-                                int nb;
-                                for (nb = 0; nb < nall; nb++)
-                                    if (((bits >> nb) & 1) && !seen[nb]) {
-                                        seen[nb] = 1;
-                                        queue[tail++] = nb;
-                                    }
-                            }
-                            for (ci = 0; ci < nall; ci++) {
-                                if (!seen[ci]) {
-                                    sslErrorLog("sslVerifyCertChainOpenSSL: cert %d not "
-                                                "reachable from leaf (cert %d) -- "
-                                                "rejecting\n", ci, root);
-                                    result = errSSLXCertChainInvalid;
-                                    break;
+                        }
+                        while (head < tail) {
+                            uint64_t bits = issuerBits[queue[head++]];
+                            int nb;
+                            for (nb = 0; nb < nall; nb++)
+                                if (((bits >> nb) & 1) && !seen[nb] &&
+                                    tls12_cert_time_ok(h, all[nb])) {
+                                    seen[nb] = 1;
+                                    queue[tail++] = nb;
                                 }
+                        }
+                        for (ui = 0; ui < unver; ui++) {
+                            if (topAnchored[ui] && seen[unverIdx[ui]]) {
+                                leafReachedAnchor = 1;
+                                break;
                             }
-                            if (result != errSSLXCertChainInvalid) {
-                                result = noErr;
-                                sslErrorLog("sslVerifyCertChainOpenSSL: chain VALID via "
-                                            "manual ECDSA-SHA2 verification (%d EC "
-                                            "link(s), %d top cert(s) anchored, all "
-                                            "certs reachable from leaf)\n",
-                                            ecLinks, unver);
-                            }
+                        }
+                        if (leafReachedAnchor) {
+                            result = noErr;
+                            sslErrorLog("sslVerifyCertChainOpenSSL: chain VALID via "
+                                        "manual ECDSA-SHA2 verification (%d EC "
+                                        "link(s), handshake leaf 0 reaches anchored top %d)\n",
+                                        ecLinks, unverIdx[ui]);
+                        } else {
+                            sslErrorLog("sslVerifyCertChainOpenSSL: handshake leaf "
+                                        "(cert 0) does not reach any anchored top -- "
+                                        "rejecting\n");
+                            result = errSSLXCertChainInvalid;
                         }
                     } else {
                         sslErrorLog("sslVerifyCertChainOpenSSL: ECDSA-SHA2 links OK but "
@@ -965,7 +993,7 @@ OSStatus sslVerifyCertChainOpenSSL(SSLContext *ctx,
         }
     }
 
-    /* ---- 4. hostname check (SAN dNSName, wildcard-aware) ---- */
+    /* ---- 4. hostname/IP check (SAN dNSName / iPAddress) on handshake leaf ---- */
     if (result == noErr && ctx->peerDomainName && ctx->peerDomainNameLen > 0) {
         int idx = pExtByNID(leafX, NID_subject_alt_name, -1);
         int hostOK = 0;
@@ -977,28 +1005,24 @@ OSStatus sslVerifyCertChainOpenSSL(SSLContext *ctx,
                     const unsigned char *der = pStrData(os);
                     int derlen = pStrLen(os);
                     if (der && derlen > 0) {
-                        hostOK = san_der_matches_host(der, derlen,
+                        hostOK = tls12_san_der_matches_host(der, derlen,
                                      ctx->peerDomainName, ctx->peerDomainNameLen);
                     }
                 }
             }
         }
         if (!hostOK) {
-            /* Non-fatal: the CSSM SSL SecPolicy already validated the hostname
-             * during SecTrustEvaluate (it failed only on EC key parsing, not on
-             * the SAN check). Our hand-rolled SAN parser is a belt-and-suspenders
-             * extra; do not reject a cryptographically-valid chain on it. */
-            sslErrorLog("sslVerifyCertChainOpenSSL: SAN self-check did not match "
-                        "(non-fatal; system policy already checked hostname)\n");
+            sslErrorLog("sslVerifyCertChainOpenSSL: handshake leaf SAN did not match host\n");
+            result = errSSLHostNameMismatch;
         } else {
-            sslErrorLog("sslVerifyCertChainOpenSSL: SAN self-check matched\n");
+            sslErrorLog("sslVerifyCertChainOpenSSL: handshake leaf SAN matched\n");
         }
     }
 
 done:
     if (sctx)      pCtx_free(sctx);
     if (bio)       pBIO_free(bio);
-    /* untrusted stack no longer used (intermediates added to store) */
+    if (untrusted) psk_free(untrusted);
     if (store)     pStore_free(store);
     {
         int i;

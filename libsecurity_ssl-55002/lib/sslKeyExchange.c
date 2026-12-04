@@ -238,7 +238,6 @@ sslVerifyTLS12RSA(SSLContext *ctx, int nid, const uint8 *hash, size_t hashLen,
         sslErrorLog("sslVerifyTLS12RSA: missing libcrypto symbols\n");
         return errSSLCrypto;
     }
-    { FILE*_f=fopen("/tmp/nine808b.log","a"); if(_f){fprintf(_f,"RSAV enter nid=%d hashLen=%d sigLen=%d\n",nid,(int)hashLen,(int)sigLen);fclose(_f);} }
 
     leaf = ctx->peerCert;
     if (leaf == NULL) { sslErrorLog("sslVerifyTLS12RSA: no peer cert\n"); return errSSLCrypto; }
@@ -253,7 +252,6 @@ sslVerifyTLS12RSA(SSLContext *ctx, int nid, const uint8 *hash, size_t hashLen,
     if (rsa == NULL) { sslErrorLog("sslVerifyTLS12RSA: not an RSA key\n"); goto out; }
 
     rc = prv(nid, hash, (unsigned int)hashLen, sig, (unsigned int)sigLen, rsa);
-    { FILE*_f=fopen("/tmp/nine808b.log","a"); if(_f){fprintf(_f,"RSAV RSA_verify rc=%d\n",rc);fclose(_f);} }
     if (rc == 1) ortn = noErr;
     else { sslErrorLog("sslVerifyTLS12RSA: RSA_verify rc=%d\n", rc); ortn = errSSLDecryptionFail; }
 

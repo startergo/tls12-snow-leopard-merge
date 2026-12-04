@@ -67,6 +67,8 @@ static void tlsDump(const char *name, void *b, unsigned len)
  */
 #define PLS_MASTER_SECRET			"master secret"
 #define PLS_MASTER_SECRET_LEN		13
+#define PLS_EXTENDED_MASTER_SECRET		"extended master secret"
+#define PLS_EXTENDED_MASTER_SECRET_LEN	22
 #define PLS_KEY_EXPAND				"key expansion"
 #define PLS_KEY_EXPAND_LEN			13
 #define PLS_CLIENT_FINISH			"client finished"
@@ -266,48 +268,63 @@ static OSStatus tls1WriteRecord(
 #endif
 
 static OSStatus tls1DecryptRecord(
-	UInt8 type, 
-	SSLBuffer *payload, 
+	UInt8 type,
+	SSLBuffer *payload,
 	SSLContext *ctx)
-{   
+{
 	OSStatus    err;
     SSLBuffer   content;
-    
-    if ((ctx->readCipher.symCipher->blockSize > 0) &&
-        ((payload->length % ctx->readCipher.symCipher->blockSize) != 0)) {
+    UInt8       blockSize = ctx->readCipher.symCipher->blockSize;
+    size_t      digestSize = ctx->readCipher.macRef->hash->digestSize;
+
+    if ((blockSize > 0) &&
+        ((payload->length % blockSize) != 0)) {
 		SSLFatalSessionAlert(SSL_AlertRecordOverflow, ctx);
         return errSSLRecordOverflow;
     }
 
     /* Decrypt in place */
-    if ((err = ctx->readCipher.symCipher->decrypt(*payload, 
-    		*payload, 
-    		&ctx->readCipher, 
+    if ((err = ctx->readCipher.symCipher->decrypt(*payload,
+    		*payload,
+    		&ctx->readCipher,
     		ctx)) != 0)
     {   SSLFatalSessionAlert(SSL_AlertDecryptError, ctx);
         return errSSLDecryptionFail;
     }
-    
+
 	/* Locate content within decrypted payload */
+    if (payload->length < digestSize) {
+        SSLFatalSessionAlert(SSL_AlertDecodeError, ctx);
+        return errSSLDecryptionFail;
+    }
     content.data = payload->data;
-    content.length = payload->length - ctx->readCipher.macRef->hash->digestSize;
-    if (ctx->readCipher.symCipher->blockSize > 0) {
+    content.length = payload->length - digestSize;
+    if (blockSize > 0) {
+		/* RFC 4346 §6.2.3.2: TLS 1.1 CBC carries a 1-block explicit IV; the
+		 * decrypted first block is discarded, while CBC chaining used the wire
+		 * IV ciphertext block to decrypt block 1 properly. */
+		if (ctx->negProtocolVersion >= TLS_Version_1_1) {
+			if (payload->length < (size_t)blockSize + 1 + digestSize) {
+				SSLFatalSessionAlert(SSL_AlertDecodeError, ctx);
+				return errSSLDecryptionFail;
+			}
+			content.data   += blockSize;
+			content.length -= blockSize;
+		}
+
 		/* for TLSv1, padding can be anywhere from 0 to 255 bytes */
 		UInt8 padSize = payload->data[payload->length - 1];
 		UInt8 *padChars;
-		
-		/* verify that all padding bytes are equal - WARNING - OpenSSL code
-		 * has a special case here dealing with some kind of bug related to
-		 * even size packets...beware... */
-		if(padSize > payload->length) {
+
+		if ((size_t)(1 + padSize) > content.length) {
 			SSLFatalSessionAlert(SSL_AlertDecodeError, ctx);
-        	sslErrorLog("tls1DecryptRecord: bad padding length (%d)\n", 
-        		(unsigned)payload->data[payload->length - 1]);
+        	sslErrorLog("tls1DecryptRecord: bad padding length (%d)\n",
+        		(unsigned)padSize);
             return errSSLDecryptionFail;
 		}
-		padChars = payload->data + payload->length - padSize;
-		while(padChars < (payload->data + payload->length)) {
-			if(*padChars++ != padSize) {
+		padChars = payload->data + payload->length - 1 - padSize;
+		while (padChars < (payload->data + payload->length)) {
+			if (*padChars++ != padSize) {
 				SSLFatalSessionAlert(SSL_AlertDecodeError, ctx);
 				sslErrorLog("tls1DecryptRecord: bad padding value\n");
 				return errSSLDecryptionFail;
@@ -317,17 +334,17 @@ static OSStatus tls1DecryptRecord(
         content.length -= (1 + padSize);
     }
 
-	/* Verify MAC on payload */
-    if (ctx->readCipher.macRef->hash->digestSize > 0)       
+	/* Verify MAC on payload (relative to content.data so TLS 1.1 IV shift applies) */
+    if (digestSize > 0)
 		/* Optimize away MAC for null case */
-        if ((err = SSLVerifyMac(type, &content, 
-				payload->data + content.length, ctx)) != 0)
+        if ((err = SSLVerifyMac(type, &content,
+				content.data + content.length, ctx)) != 0)
         {   SSLFatalSessionAlert(SSL_AlertBadRecordMac, ctx);
             return errSSLBadRecordMac;
         }
-    
+
     *payload = content;     /* Modify payload buffer to indicate content length */
-    
+
     return noErr;
 }
 
@@ -407,8 +424,18 @@ OSStatus tls1ComputeMac (
 	}
 	p = SSLEncodeUInt64(hdr, seqNo);
 	*p++ = type;
-	*p++ = TLS_Version_1_0 >> 8;
-	*p++ = TLS_Version_1_0 & 0xff;
+	/* RFC 4346 §6.2.3.1: the MAC covers TLSCompressed.version, i.e. the
+	 * negotiated record version. Apple hard-coded TLS 1.0 because this callout
+	 * table only ever served TLS 1.0; the backport routes TLS 1.1 here too, so
+	 * a fixed 0x0301 made every TLS 1.1 record fail the peer's MAC check. */
+	{
+		SSLProtocolVersion macVers = ctx->negProtocolVersion;
+		if (macVers < TLS_Version_1_0) {
+			macVers = TLS_Version_1_0;     /* SSLv3 uses ssl3ComputeMac, defensive */
+		}
+		*p++ = macVers >> 8;
+		*p++ = macVers & 0xff;
+	}
 	*p++ = data.length >> 8;
 	*p   = data.length & 0xff;
 	serr = hmac->update(hmacCtx, hdr, HDR_LENGTH);
@@ -574,9 +601,48 @@ OSStatus tls1GenerateMasterSecret (
 {
 	unsigned char randBuf[2 * SSL_CLIENT_SRVR_RAND_SIZE];
 	OSStatus serr;
-	
+
+	if (ctx->emsNegotiated) {
+		/* RFC 7627 §4 (TLS 1.0/1.1): session_hash = MD5(msgs) || SHA-1(msgs) */
+		unsigned char sessionHash[SSL_MD5_DIGEST_LEN + SSL_SHA1_DIGEST_LEN];
+		SSLBuffer md5Clone = {0, NULL};
+		SSLBuffer shaClone = {0, NULL};
+		SSLBuffer digBuf;
+
+		if (ctx->md5State.data == NULL || ctx->shaState.data == NULL) {
+			return errSSLInternal;
+		}
+		serr = CloneHashState(&SSLHashMD5, &ctx->md5State, &md5Clone, ctx);
+		if (serr) goto ems_done;
+		serr = CloneHashState(&SSLHashSHA1, &ctx->shaState, &shaClone, ctx);
+		if (serr) goto ems_done;
+		digBuf.data = sessionHash;
+		digBuf.length = SSL_MD5_DIGEST_LEN;
+		serr = SSLHashMD5.final(&md5Clone, &digBuf);
+		if (serr) goto ems_done;
+		digBuf.data = sessionHash + SSL_MD5_DIGEST_LEN;
+		digBuf.length = SSL_SHA1_DIGEST_LEN;
+		serr = SSLHashSHA1.final(&shaClone, &digBuf);
+		if (serr) goto ems_done;
+		serr = SSLInternal_PRF(ctx,
+			ctx->preMasterSecret.data,
+			ctx->preMasterSecret.length,
+			(const unsigned char *)PLS_EXTENDED_MASTER_SECRET,
+			PLS_EXTENDED_MASTER_SECRET_LEN,
+			sessionHash,
+			SSL_MD5_DIGEST_LEN + SSL_SHA1_DIGEST_LEN,
+			ctx->masterSecret,
+			SSL_MASTER_SECRET_SIZE);
+	ems_done:
+		SSLFreeBuffer(&md5Clone, ctx);
+		SSLFreeBuffer(&shaClone, ctx);
+		memset(sessionHash, 0, sizeof(sessionHash));
+		tlsDump("extended master secret", ctx->masterSecret, SSL_MASTER_SECRET_SIZE);
+		return serr;
+	}
+
 	memmove(randBuf, ctx->clientRandom, SSL_CLIENT_SRVR_RAND_SIZE);
-	memmove(randBuf + SSL_CLIENT_SRVR_RAND_SIZE, 
+	memmove(randBuf + SSL_CLIENT_SRVR_RAND_SIZE,
 		ctx->serverRandom, SSL_CLIENT_SRVR_RAND_SIZE);
 	serr = SSLInternal_PRF(ctx,
 		ctx->preMasterSecret.data,
@@ -676,7 +742,7 @@ OSStatus tls1ComputeCertVfyMac (
 
 const SslTlsCallouts Tls1Callouts = {
 	tls1DecryptRecord,
-	ssl3WriteRecord,
+	tls12WriteRecord,	/* shared writer: no explicit IV for TLS 1.0, explicit IV for TLS 1.1 CBC */
 	tls1InitMac,
 	tls1FreeMac,
 	tls1ComputeMac,

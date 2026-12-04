@@ -151,6 +151,12 @@ OSStatus SSLInternalSetSessionTicket(
    const void *ticket,
    size_t ticketLength);
 
+/* RFC 7627 / RFC 5746 telemetry SPI for test harnesses */
+OSStatus SSLInternalGetNegotiatedExtensions(
+   SSLContextRef ctx,
+   Boolean *ems,
+   Boolean *secureRenegotiation);
+
 /* ECDH named curves */
 typedef enum {
 	SSL_Curve_None      = -1,

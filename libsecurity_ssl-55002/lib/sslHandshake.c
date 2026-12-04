@@ -296,6 +296,17 @@ SSLAdvanceHandshake(SSLHandshakeType processed, SSLContext *ctx)
     
     switch (processed)
     {   case SSL_HdskHelloRequest:
+            if (ctx->state == SSL_HdskStateClientUninit) {
+                /* Initial client handshake kickstart from SSLInitConnection */
+            } else if (ctx->state != SSL_HdskStateClientReady) {
+                /* RFC 5246 §7.4.1.1: ignore HelloRequest during an active handshake */
+                return noErr;
+            } else if (!ctx->secureRenegotiation) {
+                /* RFC 5746 §4.2: refuse insecure renegotiation; keep connection alive */
+                return SSLSendAlert(SSL_AlertLevelWarning, SSL_AlertNoRenegotiation, ctx);
+            }
+            ctx->emsRequested  = false;
+            ctx->emsNegotiated = false;
 			ctx->certRequested = 0;
 			ctx->certSent = 0;
 			ctx->certReceived = 0;
@@ -471,10 +482,30 @@ SSLAdvanceHandshake(SSLHandshakeType processed, SSLContext *ctx)
                     return err;
                 }
                 if ((sessionIdentifier.length == ctx->sessionID.length) &&
-                    (memcmp(sessionIdentifier.data, ctx->sessionID.data, 
+                    (memcmp(sessionIdentifier.data, ctx->sessionID.data,
 							ctx->sessionID.length) == 0) &&
-					(sessionProt == ctx->negProtocolVersion)) 
+					(sessionProt == ctx->negProtocolVersion))
                 {
+					Boolean cachedEMS = false;
+					if ((err = SSLRetrieveSessionEMS(ctx->resumableSession,
+							&cachedEMS, ctx)) != 0)
+					{   SSLFreeBuffer(&sessionIdentifier, ctx);
+						SSLFatalSessionAlert(SSL_AlertInternalError, ctx);
+						return err;
+					}
+					if (cachedEMS != ctx->emsNegotiated)
+					{   /* RFC 7627 §5.3: abort if abbreviated handshake disagrees on EMS */
+						sslErrorLog("SSLAdvanceHandshake: EMS mismatch on resume (cached=%d neg=%d)\n",
+							(int)cachedEMS, (int)ctx->emsNegotiated);
+						SSLFreeBuffer(&sessionIdentifier, ctx);
+						SSLFatalSessionAlert(SSL_AlertHandshakeFail, ctx);
+						return errSSLNegotiation;
+					}
+					if (!ctx->emsNegotiated) {
+						/* RFC 7627 §5.3: continuing a resumed non-EMS session MUST NOT
+						 * allow renegotiation on this connection. */
+						ctx->secureRenegotiation = false;
+					}
 					sslLogResumSessDebug("===RESUMING SSL3 client-side session");
                     if ((err = SSLInstallSessionFromData(ctx->resumableSession,
 							ctx)) != 0 ||
@@ -686,6 +717,7 @@ SSLAdvanceHandshake(SSLHandshakeType processed, SSLContext *ctx)
                     return err;
                 ctx->writeCipher.ready = 1;
             }
+            ctx->initialHandshakeDone = true;
             if (ctx->protocolSide == SSL_ServerSide) {
                 SSLChangeHdskState(ctx, SSL_HdskStateServerReady);
             }

@@ -1484,7 +1484,28 @@ if [ "$STAGE" = "all" ] || [ "$STAGE" = "daemon" ]; then
 fi
 
 if [ "$STAGE" = "all" ] || [ "$STAGE" = "relink" ]; then
-  say "STEP 5: relink both arch monoliths + lipo fat"
+  say "STEP 5: refresh Security.exp + relink both arch monoliths + lipo fat"
+  # Keep Security.exp synced with component .exp edits (e.g. security_ssl.exp)
+  # without requiring a full STAGE=bootstrap rerun.
+  {
+    for c in $COMPS ssl; do
+      cver=$(comp_ver "$c"); cvernum="${cver##*-}"
+      csrc=$(ls -d "$VM"/libsecurity_${c}*-${cvernum} 2>/dev/null | head -1)
+      [ -n "$csrc" ] || continue
+      for e in "$csrc"/lib/*.exp; do
+        [ -f "$e" ] && awk '{print}' "$e"
+      done
+    done
+  } | grep -v '^[[:space:]]*#' | grep -v '^[[:space:]]*$' \
+    | grep -vE '^_CSSM_SPI_Module(Attach|Detach|Load|Unload)$' \
+    | sort -u > "$VM/Security.exp.new" 2>/dev/null
+  if [ -s "$VM/Security.exp.new" ]; then
+    mv "$VM/Security.exp.new" "$VM/Security.exp"
+    echo "  Security.exp: refreshed $(wc -l < "$VM/Security.exp" | tr -d ' ') exported symbol(s)"
+  else
+    rm -f "$VM/Security.exp.new"
+    echo "  WARN could not regenerate Security.exp; keeping the existing list"
+  fi
   # link-fat-framework.sh links BOTH arches with the current recipe
   # (no -dead_strip, per-arch force_load of client-ONLY securityd_client, -lbsm)
   VM="$VM" bash "$VM/link-fat-framework.sh"
