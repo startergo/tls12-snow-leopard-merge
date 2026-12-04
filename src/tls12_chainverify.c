@@ -773,8 +773,11 @@ OSStatus sslVerifyCertChainOpenSSL(SSLContext *ctx,
                  * on the anchor path are verified natively by libcrypto. */
                 if (ok && ecLinks > 0) {
                     void *anchorStore = pStore_new();
-                    int anchored = 0;
+                    int storeReady = 0;
+                    int anyAnchored = 0;
+                    int topAnchored[64];
                     int ui;
+                    for (ui = 0; ui < unver; ui++) topAnchored[ui] = 0;
                     /* Anchoring can only proceed with a populated anchor-only
                      * store. If the bundle cannot be opened or yields no
                      * anchors, fail the phase outright: running per-cert
@@ -797,10 +800,10 @@ OSStatus sslVerifyCertChainOpenSSL(SSLContext *ctx,
                                 sslErrorLog("sslVerifyCertChainOpenSSL: no anchors loaded "
                                             "for anchoring\n");
                             else
-                                anchored = 1;
+                                storeReady = 1;
                         }
                     }
-                    for (ui = 0; ui < unver && anchored; ui++) {
+                    for (ui = 0; ui < unver && storeReady; ui++) {
                         void *uCert = all[unverIdx[ui]];
                         void *uctx = pCtx_new();
                         void *usk = psk_new();
@@ -884,24 +887,24 @@ OSStatus sslVerifyCertChainOpenSSL(SSLContext *ctx,
                         if (uOk) {
                             sslErrorLog("sslVerifyCertChainOpenSSL: cert %d anchored\n",
                                         unverIdx[ui]);
+                            topAnchored[ui] = 1;
+                            anyAnchored = 1;
                         } else {
                             sslErrorLog("sslVerifyCertChainOpenSSL: cert %d does not "
                                         "reach a trusted anchor\n", unverIdx[ui]);
-                            anchored = 0;
                         }
                     }
                     if (anchorStore) pStore_free(anchorStore);
-                    if (anchored) {
-                        /* Connectivity: every cert must be reachable from the
-                         * LEAF by following issuer edges. The pairwise pass
-                         * alone would let a set containing a detached attacker
-                         * cycle (two certs that sign each other) pass as
-                         * "verified" while an unrelated, legitimately
-                         * anchored cert satisfies the top checks; leaf-to-top
-                         * reachability kills that and any decoy tail with it.
-                         * The leaf is the cert whose SAN matches the hostname
-                         * we are connected to -- list order is not reliable
-                         * (see the ordering notes above). */
+                    if (anyAnchored) {
+                        /* Connectivity (RFC 5280 leaf-to-anchor path): starting
+                         * at the LEAF (located by SAN match against peer
+                         * hostname), follow verified issuer edges and require
+                         * that at least one ANCHORED top is reachable from the
+                         * leaf. Rejects detached attacker cycles ({leaf -> A <->
+                         * B} + unrelated real root) while allowing servers that
+                         * include an extra self-signed root or unused cross-cert
+                         * (e.g. Let's Encrypt 5-cert chain ending with X2-by-X1
+                         * + self-signed X1). */
                         int root = -1, ci, head = 0, tail = 0;
                         int queue[64], seen[64];
                         for (ci = 0; ci < nall; ci++) seen[ci] = 0;
@@ -922,6 +925,7 @@ OSStatus sslVerifyCertChainOpenSSL(SSLContext *ctx,
                                         "the peer hostname -- cannot locate leaf\n");
                             result = errSSLXCertChainInvalid;
                         } else {
+                            int leafReachedAnchor = 0;
                             queue[tail++] = root;
                             seen[root] = 1;
                             while (head < tail) {
@@ -933,22 +937,23 @@ OSStatus sslVerifyCertChainOpenSSL(SSLContext *ctx,
                                         queue[tail++] = nb;
                                     }
                             }
-                            for (ci = 0; ci < nall; ci++) {
-                                if (!seen[ci]) {
-                                    sslErrorLog("sslVerifyCertChainOpenSSL: cert %d not "
-                                                "reachable from leaf (cert %d) -- "
-                                                "rejecting\n", ci, root);
-                                    result = errSSLXCertChainInvalid;
+                            for (ui = 0; ui < unver; ui++) {
+                                if (topAnchored[ui] && seen[unverIdx[ui]]) {
+                                    leafReachedAnchor = 1;
                                     break;
                                 }
                             }
-                            if (result != errSSLXCertChainInvalid) {
+                            if (leafReachedAnchor) {
                                 result = noErr;
                                 sslErrorLog("sslVerifyCertChainOpenSSL: chain VALID via "
                                             "manual ECDSA-SHA2 verification (%d EC "
-                                            "link(s), %d top cert(s) anchored, all "
-                                            "certs reachable from leaf)\n",
-                                            ecLinks, unver);
+                                            "link(s), leaf %d reaches anchored top %d)\n",
+                                            ecLinks, root, unverIdx[ui]);
+                            } else {
+                                sslErrorLog("sslVerifyCertChainOpenSSL: leaf (cert %d) "
+                                            "does not reach any anchored top -- "
+                                            "rejecting\n", root);
+                                result = errSSLXCertChainInvalid;
                             }
                         }
                     } else {

@@ -208,7 +208,6 @@ SSLProcessCertificate(SSLBuffer message, SSLContext *ctx)
 								  &a_cert->derCert,
 								  &ctx->peerPubKey,
 								  &ctx->peerPubKeyCsp);
-	{FILE*_f=fopen("/tmp/nine808.log","a");if(_f){fprintf(_f,"log9808sc: after sslPubKeyFromCert keyErr=%d err=%d kx=%d\n",(int)keyErr,(int)err,ctx->selectedCipherSpec?(int)ctx->selectedCipherSpec->keyExchangeMethod:-1);fclose(_f);}}
 		/*
 		 * TLS 1.2 ECDSA fix: Apple's CSSM (CSSM_CL_CertGetKeyInfo, inside
 		 * sslPubKeyFromCert) fails to extract an EC public key from an ECDSA
@@ -235,7 +234,6 @@ SSLProcessCertificate(SSLBuffer message, SSLContext *ctx)
 	 * that happens, extract modulus+exponent from the leaf DER via libcrypto and
 	 * build a usable PKCS1 peerPubKey via sslGetPubKeyFromBits, so the SKE
 	 * signature verification works. Set keyErr=noErr on success. */
-	{FILE*_f=fopen("/tmp/rsa_recover.log","a");if(_f){fprintf(_f,"entry keyErr=%d kx=%d\n",(int)keyErr,ctx->selectedCipherSpec?(int)ctx->selectedCipherSpec->keyExchangeMethod:-1);fclose(_f);}}
 	if (keyErr != noErr && ctx->selectedCipherSpec != NULL &&
 	    (ctx->selectedCipherSpec->keyExchangeMethod == SSL_ECDHE_RSA ||
 	     ctx->selectedCipherSpec->keyExchangeMethod == SSL_RSA ||
@@ -244,12 +242,14 @@ SSLProcessCertificate(SSLBuffer message, SSLContext *ctx)
 			unsigned char **modOut, unsigned int *modLen,
 			unsigned char **expOut, unsigned int *expLen);
 		unsigned char *mb = NULL, *eb = NULL; unsigned int ml = 0, el = 0;
-		int _xr=tls12ExtractRSAPubKey(a_cert->derCert.data,(long)a_cert->derCert.length,&mb,&ml,&eb,&el);{FILE*_f=fopen("/tmp/rsa_recover.log","a");if(_f){fprintf(_f,"extract rc=%d ml=%u el=%u\n",_xr,ml,el);fclose(_f);}}if (_xr == 0 && mb && eb) {
+		int _xr=tls12ExtractRSAPubKey(a_cert->derCert.data,(long)a_cert->derCert.length,&mb,&ml,&eb,&el);
+		if (_xr == 0 && mb && eb) {
 			SSLBuffer modBuf, expBuf;
 			modBuf.data = mb; modBuf.length = ml;
 			expBuf.data = eb; expBuf.length = el;
 			CSSM_KEY_PTR rsaKey = NULL; CSSM_CSP_HANDLE rsaCsp = 0;
-			OSStatus _gb=sslGetPubKeyFromBits(ctx,&modBuf,&expBuf,&rsaKey,&rsaCsp);{FILE*_f=fopen("/tmp/rsa_recover.log","a");if(_f){fprintf(_f,"getbits rc=%d key=%p\n",(int)_gb,(void*)rsaKey);fclose(_f);}}if (_gb == noErr && rsaKey != NULL) {
+			OSStatus _gb=sslGetPubKeyFromBits(ctx,&modBuf,&expBuf,&rsaKey,&rsaCsp);
+			if (_gb == noErr && rsaKey != NULL) {
 				rsaKey->KeyHeader.KeyUsage |= CSSM_KEYUSE_VERIFY | CSSM_KEYUSE_ENCRYPT;
 				if (ctx->peerPubKey != NULL)
 					sslFreeKey(ctx->peerPubKeyCsp, &ctx->peerPubKey, NULL);

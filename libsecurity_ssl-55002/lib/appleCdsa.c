@@ -1197,7 +1197,6 @@ OSStatus sslPubKeyFromCert(
 	}
 	SSLBUF_TO_CSSM(derCert, &certData);
 	crtn = CSSM_CL_CertGetKeyInfo(ctx->clHand, &certData, pubKey);
-	{FILE*_f=fopen("/tmp/nine808.log","a");if(_f){fprintf(_f,"log9808: CertGetKeyInfo crtn=0x%lx\n",(unsigned long)crtn);fclose(_f);}}
 	if(crtn) {
 		return errSSLBadCert;
 	}
@@ -1261,7 +1260,6 @@ static void sslReleaseArray(
 	
 	numCerts = SSLGetCertificateChainLength(certChain);
 	if(numCerts == 0) {
-		{FILE*_f=fopen("/tmp/nine808.log","a");if(_f){fprintf(_f,"log9808: numCerts==0\n");fclose(_f);}}
 		return errSSLBadCert;
 	}
 	

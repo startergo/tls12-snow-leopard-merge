@@ -506,14 +506,16 @@ int tls12TrustEvaluateOpenSSL(CFArrayRef certs, const char *hostname, size_t hos
                 }
             }
 
-            /* every unverified cert must chain to a trusted anchor. The store
+            /* Check which unverified certs chain to a trusted anchor. The store
              * holds ONLY bundle anchors (peer certs ride the untrusted stack),
              * so anchoring can never succeed via store membership of a peer
              * cert; RSA links on the path are verified natively by libcrypto. */
             if (ok && ecLinks > 0) {
-                int anchored = 1;   /* main store load was validated above */
+                int anyAnchored = 0;
                 int ui;
-                for (ui = 0; ui < unver && anchored; ui++) {
+                int topAnchored[64];
+                for (ui = 0; ui < unver; ui++) topAnchored[ui] = 0;
+                for (ui = 0; ui < unver; ui++) {
                     void *uCert = owned[unverIdx[ui]];
                     void *uctx = pCtx_new();
                     int uOk = 0;
@@ -599,22 +601,26 @@ int tls12TrustEvaluateOpenSSL(CFArrayRef certs, const char *hostname, size_t hos
                     if (uOk) {
                         tlsTrustLog("tls12TrustEvaluateOpenSSL: cert %d anchored\n",
                                     unverIdx[ui]);
+                        topAnchored[ui] = 1;
+                        anyAnchored = 1;
                     } else {
                         tlsTrustLog("tls12TrustEvaluateOpenSSL: cert %d does not reach "
                                     "a trusted anchor\n", unverIdx[ui]);
-                        anchored = 0;
                     }
                 }
-                if (anchored) {
-                    /* Connectivity: every cert must be reachable from the
-                     * LEAF by following issuer edges. The pairwise pass alone
-                     * would let a set containing a detached attacker cycle
-                     * (two certs that sign each other) pass as "verified"
-                     * while an unrelated, legitimately anchored cert
-                     * satisfies the top checks; leaf-to-top reachability
-                     * kills that and any decoy tail with it. The leaf is the
-                     * cert whose SAN matches the hostname -- list order is
-                     * not reliable (see the SAN note below). */
+                if (anyAnchored) {
+                    /* Connectivity (RFC 5280 leaf-to-anchor path): starting at
+                     * the LEAF (located by SAN match against hostname), follow
+                     * verified issuer edges and require that at least one
+                     * ANCHORED top is reachable from the leaf.
+                     *
+                     * - Kills detached attacker cycles ({leaf -> A <-> B} +
+                     *   unrelated real anchored root): the BFS stays inside
+                     *   {leaf, A, B} and never reaches an anchored top.
+                     * - Allows servers that include an extra self-signed root
+                     *   or unused cross-cert (e.g. Let's Encrypt 5-cert chain
+                     *   ending with X2-by-X1 + self-signed X1, where X2 anchors
+                     *   against store X1 so peer X1 has no incoming edge). */
                     int root = -1, ci, head = 0, tail = 0;
                     int queue[64], seen[64];
                     for (ci = 0; ci < nowned; ci++) seen[ci] = 0;
@@ -638,10 +644,10 @@ int tls12TrustEvaluateOpenSSL(CFArrayRef certs, const char *hostname, size_t hos
                                     "hostname -- cannot locate leaf\n");
                         result = -1;
                     } else {
+                        int leafReachedAnchor = 0;
                         if (root < 0) {
                             /* non-SSL policy (no hostname): fall back to the
-                             * first cert; ordering pathologies surface as a
-                             * reachability rejection rather than silent accept */
+                             * first cert */
                             root = 0;
                         }
                         queue[tail++] = root;
@@ -655,22 +661,21 @@ int tls12TrustEvaluateOpenSSL(CFArrayRef certs, const char *hostname, size_t hos
                                     queue[tail++] = nb;
                                 }
                         }
-                        for (ci = 0; ci < nowned; ci++) {
-                            if (!seen[ci]) {
-                                tlsTrustLog("tls12TrustEvaluateOpenSSL: cert %d not "
-                                            "reachable from leaf (cert %d) -- "
-                                            "rejecting\n", ci, root);
-                                anchored = 0;
+                        for (ui = 0; ui < unver; ui++) {
+                            if (topAnchored[ui] && seen[unverIdx[ui]]) {
+                                leafReachedAnchor = 1;
                                 break;
                             }
                         }
-                        if (anchored) {
+                        if (leafReachedAnchor) {
                             result = 0;
                             tlsTrustLog("tls12TrustEvaluateOpenSSL: chain VALID via "
                                         "manual ECDSA-SHA2 verification (%d EC link(s), "
-                                        "%d top cert(s) anchored, all certs reachable "
-                                        "from leaf)\n", ecLinks, unver);
+                                        "leaf %d reaches anchored top %d)\n",
+                                        ecLinks, root, unverIdx[ui]);
                         } else {
+                            tlsTrustLog("tls12TrustEvaluateOpenSSL: leaf (cert %d) does "
+                                        "not reach any anchored top -- rejecting\n", root);
                             result = -1;
                         }
                     }
