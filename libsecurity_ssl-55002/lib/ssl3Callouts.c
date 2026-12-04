@@ -40,11 +40,10 @@
  * that this might result in a loop (since sending an alert causes ssl3WriteRecord
  * to be called).
  *
- * As far as I can tell, we can use this same routine for SSLv3 and TLSv1, as long 
- * as we're not trying to use the "variable length padding" feature of TLSv1.
- * OpenSSL doesn't use that feature; for now, neither will we. Thus this routine
- * is used for the SslTlsCallouts.writeRecord function for SSLv3, TLS1.0, and TLS1.1.
- * TLS 1.2 uses tls12WriteRecord (in tls12Callouts.c) which prepends an explicit IV.
+ * Used for Ssl3Callouts.writeRecord (SSLv3 and pre-cipher handshake records).
+ * TLS 1.0, TLS 1.1, and TLS 1.2 route through tls12WriteRecord (in
+ * tls12Callouts.c), which omits the explicit IV for TLS 1.0 and prepends the
+ * RFC 4346/5246 §6.2.3.2 explicit IV for TLS 1.1/1.2 CBC records.
  */
 OSStatus ssl3WriteRecord(
 	SSLRecord rec, 
@@ -56,7 +55,6 @@ OSStatus ssl3WriteRecord(
     SSLBuffer       payload, mac;
     UInt8           *charPtr;
     UInt16          payloadSize,blockSize;
-    UInt16          explicitIVLen;
     
 	/* Change: added TLS_Version_1_1 and TLS_Version_1_2 cases.
 	 * TLS 1.2 records are routed here only for handshake messages sent
@@ -75,19 +73,9 @@ OSStatus ssl3WriteRecord(
 			return errSSLInternal;
 	}
     assert(rec.contents.length <= 16384);
-
-    /* RFC 4349 §6.2.3.2: TLS 1.1 prepends a random explicit IV (one block) to
-     * every CBC record. Emitted only for CBC ciphers under TLS >= 1.1; SSLv3 and
-     * TLS 1.0 records are unchanged. The peer strips it in tls1DecryptRecord. */
-    explicitIVLen = 0;
-    if (ctx->negProtocolVersion >= TLS_Version_1_1 &&
-        ctx->writeCipher.symCipher->blockSize > 0) {
-        explicitIVLen = (UInt16)ctx->writeCipher.symCipher->blockSize;
-    }
-
+    
     /* Allocate enough room for the transmitted record, which will be:
      *  5 bytes of header +
-     *  explicit IV [TLS 1.1+ block ciphers only] +
      *  encrypted contents +
      *  macLength +
      *  padding [block ciphers only] +
@@ -99,32 +87,18 @@ OSStatus ssl3WriteRecord(
     {   padding = blockSize - (payloadSize % blockSize) - 1;
         payloadSize += padding + 1;
     }
-    payloadSize = (UInt16)(payloadSize + explicitIVLen);
-
+	
 	out = (WaitingRecord *)sslMalloc(offsetof(WaitingRecord, data) +
 		5 + payloadSize);
 	out->next = NULL;
 	out->sent = 0;
 	out->length = 5 + payloadSize;
-
+    
     charPtr = out->data;
     *(charPtr++) = rec.contentType;
     charPtr = SSLEncodeInt(charPtr, rec.protocolVersion, 2);
     charPtr = SSLEncodeInt(charPtr, payloadSize, 2);
-
-    /* Random explicit IV (TLS 1.1+ block ciphers only). It is carried as the
-     * FIRST ENCRYPTED BLOCK, exactly like tls12WriteRecord: the peer takes the
-     * first ciphertext block as its IV and CBC chains on ciphertext, so this is
-     * self-consistent with tls1DecryptRecord (decrypt, then skip blockSize). */
-    if (explicitIVLen > 0) {
-        SSLBuffer ivBuf;
-        ivBuf.data = charPtr;
-        ivBuf.length = explicitIVLen;
-        if ((err = sslRand(ctx, &ivBuf)) != 0)
-            goto fail;
-        charPtr += explicitIVLen;
-    }
-
+    
     /* Copy the contents into the output buffer */
     memcpy(charPtr, rec.contents.data, rec.contents.length);
     payload.data = charPtr;
@@ -149,9 +123,7 @@ OSStatus ssl3WriteRecord(
             goto fail;
     }
     
-    /* Update payload to reflect encrypted data: explicit IV + contents + mac
-     * + padding. The IV block is encrypted along with the rest (see above). */
-    payload.data   = out->data + 5;
+    /* Update payload to reflect encrypted data: contents, mac & padding */
     payload.length = payloadSize;
     
     /* Fill in the padding bytes & padding length field with the padding value; the

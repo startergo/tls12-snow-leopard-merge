@@ -300,7 +300,7 @@ static OSStatus tls1DecryptRecord(
     content.data = payload->data;
     content.length = payload->length - digestSize;
     if (blockSize > 0) {
-		/* RFC 4349 §6.2.3.2: TLS 1.1 CBC carries a 1-block explicit IV; the
+		/* RFC 4346 §6.2.3.2: TLS 1.1 CBC carries a 1-block explicit IV; the
 		 * decrypted first block is discarded, while CBC chaining used the wire
 		 * IV ciphertext block to decrypt block 1 properly. */
 		if (ctx->negProtocolVersion >= TLS_Version_1_1) {
@@ -424,7 +424,7 @@ OSStatus tls1ComputeMac (
 	}
 	p = SSLEncodeUInt64(hdr, seqNo);
 	*p++ = type;
-	/* RFC 4349 §6.2.3.1: the MAC covers TLSCompressed.version, i.e. the
+	/* RFC 4346 §6.2.3.1: the MAC covers TLSCompressed.version, i.e. the
 	 * negotiated record version. Apple hard-coded TLS 1.0 because this callout
 	 * table only ever served TLS 1.0; the backport routes TLS 1.1 here too, so
 	 * a fixed 0x0301 made every TLS 1.1 record fail the peer's MAC check. */
@@ -742,7 +742,7 @@ OSStatus tls1ComputeCertVfyMac (
 
 const SslTlsCallouts Tls1Callouts = {
 	tls1DecryptRecord,
-	ssl3WriteRecord,
+	tls12WriteRecord,	/* shared writer: no explicit IV for TLS 1.0, explicit IV for TLS 1.1 CBC */
 	tls1InitMac,
 	tls1FreeMac,
 	tls1ComputeMac,

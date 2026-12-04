@@ -578,7 +578,7 @@ static void probe_one_conn(const Config *cfg, const char *host, int set_peer_id,
                 continue;
             }
             if (rerr == errSSLClosedGraceful || rerr == errSSLClosedNoNotify) {
-                if (got_status || header_len > 0) rerr = noErr;
+                if (got_status) rerr = noErr;
                 break;
             }
             if (rerr != noErr) break;
@@ -611,18 +611,41 @@ cleanup:
     out->ms = (long)((now_sec() - t0) * 1000.0);
 }
 
+static void json_escape(const char *src, char *dst, size_t dst_sz)
+{
+    size_t j = 0;
+    if (dst_sz == 0) return;
+    for (size_t i = 0; src[i] != '\0' && j + 1 < dst_sz; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == '"' || c == '\\') {
+            if (j + 2 >= dst_sz) break;
+            dst[j++] = '\\';
+            dst[j++] = (char)c;
+        } else if (c < 0x20 || c == 0x7f) {
+            if (j + 6 >= dst_sz) break;
+            j += (size_t)snprintf(dst + j, dst_sz - j, "\\u%04x", (unsigned)c);
+        } else {
+            dst[j++] = (char)c;
+        }
+    }
+    dst[j] = '\0';
+}
+
 static void format_result(const ProbeResult *r, int json_out, char *buf, size_t sz)
 {
     if (json_out) {
+        char host_esc[512], ip_esc[128];
+        json_escape(r->host, host_esc, sizeof(host_esc));
+        json_escape(r->ip, ip_esc, sizeof(ip_esc));
         snprintf(buf, sz,
             "{\"host\":\"%s\",\"status\":\"%s\",\"osstatus\":%d,\"errname\":\"%s\","
             "\"protocol\":\"%s\",\"cipher\":\"0x%04X\",\"ems\":%d,\"ri\":%d,"
             "\"ms\":%ld,\"resumed\":%d,\"http_status\":%d,\"http_bytes\":%lu,"
             "\"trust_result\":\"%s\",\"trust_err\":%d,\"ip\":\"%s\",\"errno\":%d}\n",
-            r->host, r->status, (int)r->osstatus, ssl_errname(r->osstatus),
+            host_esc, r->status, (int)r->osstatus, ssl_errname(r->osstatus),
             proto_name(r->protocol), (unsigned)r->cipher, r->ems, r->ri,
             r->ms, r->resumed, r->http_status, (unsigned long)r->http_bytes,
-            trust_name(r->trust_result), (int)r->trust_err, r->ip, r->sys_errno);
+            trust_name(r->trust_result), (int)r->trust_err, ip_esc, r->sys_errno);
     } else {
         snprintf(buf, sz,
             "%s\t%s\t%d\t%s\t%s\t0x%04X\t%d\t%d\t%ld\t%d\t%d\t%lu\t%s\t%d\t%s\t%d\n",
@@ -712,7 +735,9 @@ static char **read_hosts(FILE *fp, size_t *count_out)
             if (!nl) break;
             list = nl;
         }
-        list[n++] = strdup(p);
+        char *dup = strdup(p);
+        if (!dup) break;
+        list[n++] = dup;
     }
     *count_out = n;
     return list;

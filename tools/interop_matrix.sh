@@ -31,7 +31,7 @@ done
 # Pick local LAN IP reachable by slmacpro
 LAN_IP=$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || true)
 if [ -z "$LAN_IP" ]; then
-  LAN_IP=$(route -n get slmacpro.local 2>/dev/null | awk '/interface:/{iface=$2} END{if(iface) system("ipconfig getifaddr " iface)}')
+  LAN_IP=$(route -n get slmacpro.local 2>/dev/null | awk '/interface:/{iface=$2} END{if(iface) system("ipconfig getifaddr " iface)}' || true)
 fi
 [ -n "$LAN_IP" ] || { echo "FATAL: cannot determine local LAN IP" >&2; exit 1; }
 
@@ -236,17 +236,19 @@ import json, sys
 raw, srv_log = sys.argv[1], sys.argv[2]
 lines = [l for l in raw.splitlines() if l.strip().startswith("{")]
 slog = open(srv_log, errors="ignore").read()
-# Success criteria: the SERVER completed a renegotiation (SSL_accept after the
-# first) with no alert, and our client's renegotiation Finished was accepted.
+# Success criteria: both initial and renegotiation handshakes completed
+# (2x ClientHello and 4x Finished: client+server for each handshake) with no alert.
 reneg_ok = ("server renegotiates" in slog) and ("RENEGOTIATING" in slog or "SSL_accept()" in slog)
 no_fatal = "error:" not in slog and "fatal" not in slog.lower()
 client_hello_seen = slog.count("ClientHello") >= 2
-ok = reneg_ok and no_fatal and client_hello_seen
+finished_count = slog.count(", Finished")
+reneg_finished = finished_count >= 4
+ok = reneg_ok and no_fatal and client_hello_seen and reneg_finished
 d = json.loads(lines[-1]) if lines else {}
 if not ok:
-    print(f"ASSERT FAILED: reneg_ok={reneg_ok} no_fatal={no_fatal} client_hello_seen={client_hello_seen}\n  probe={d}\n  server_tail={slog[-600:]!r}")
+    print(f"ASSERT FAILED: reneg_ok={reneg_ok} no_fatal={no_fatal} client_hello_seen={client_hello_seen} finished_count={finished_count}\n  probe={d}\n  server_tail={slog[-600:]!r}")
     sys.exit(1)
-print(f"renegotiation completed server-side (2x ClientHello, no alert); client={d.get('status')} ems={d.get('ems')} ri={d.get('ri')}")
+print(f"renegotiation completed server-side (2x ClientHello, {finished_count}x Finished, no alert); client={d.get('status')} ems={d.get('ems')} ri={d.get('ri')}")
 PYEOF
   then
     echo "  PASS E8 — TLS 1.2 secure renegotiation (persistent connection)"

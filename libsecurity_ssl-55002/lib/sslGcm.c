@@ -74,6 +74,12 @@ void sslGcmBitwiseMult(const uint8_t *X, const uint8_t *Y, uint8_t *out) {
  * of magnitude faster. The table is built once per record from H. Same results
  * bit-for-bit (verified against gf_mult on random inputs, tools in
  * tests/ghash-table-check.c).
+ *
+ * Security note (cache-timing trade-off): indexing Htable[16] and rem_4bit[16]
+ * by secret-derived nibbles is not cache-timing constant-time (just as OpenSSL's
+ * non-PCLMULQDQ gcm_gmult_4bit is not, and the prior bitwise gf_mult already had
+ * secret-dependent branches). On 2006-2010 Snow Leopard CPUs without PCLMULQDQ
+ * this is an intentional trade-off for a single-user desktop TLS client.
  */
 typedef struct { uint64_t hi, lo; } u128;
 

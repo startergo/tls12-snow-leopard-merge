@@ -21,6 +21,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -161,7 +162,7 @@ def deploy_and_probe(
     remote_hosts = f"{remote_dir}/{hosts_file.name}"
     build_cmd = (
         f"cd {remote_dir} && "
-        f"/Developer/usr/bin/llvm-gcc-4.2 -arch {arch} -mmacosx-version-min=10.6 "
+        f"/Developer/usr/bin/llvm-gcc-4.2 -arch {shlex.quote(arch)} -mmacosx-version-min=10.6 "
         f"-std=gnu99 -O2 -Wall -o tls_probe tls_probe.c "
         f"-framework Security -framework CoreFoundation"
     )
@@ -171,10 +172,11 @@ def deploy_and_probe(
         raise RuntimeError(f"Compile failed on {ssh_host}:\n{cp.stdout}\n{cp.stderr}")
 
     flags = ["--jobs", str(jobs)] + (extra_flags or [])
-    env_prefix = f"DYLD_FRAMEWORK_PATH={dyld_fw_path} " if dyld_fw_path else ""
+    quoted_flags = " ".join(shlex.quote(str(f)) for f in flags)
+    env_prefix = f"DYLD_FRAMEWORK_PATH={shlex.quote(dyld_fw_path)} " if dyld_fw_path else ""
     run_cmd = (
-        f"cd {remote_dir} && {env_prefix}./tls_probe {' '.join(flags)} "
-        f"< {remote_hosts} > sl_results.tsv"
+        f"cd {remote_dir} && {env_prefix}./tls_probe {quoted_flags} "
+        f"< {shlex.quote(hosts_file.name)} > sl_results.tsv"
     )
     print(f"[probe] running on {ssh_host}: {run_cmd}", file=sys.stderr)
     t0 = time.monotonic()
@@ -308,7 +310,7 @@ def run_openssl(
 
 def is_trust_ok(row: dict[str, str]) -> bool:
     tr = row.get("trust_result", "skipped")
-    return tr in ("unspecified", "proceed", "skipped")
+    return tr in ("unspecified", "proceed")
 
 
 def classify_one(
@@ -525,6 +527,16 @@ def classify_one(
             "probes": probes,
         }
 
+    if ems_api_present and ri_with.get("ems_echoed") and row.get("ems") == "0":
+        save_cache()
+        return {
+            "host": host,
+            "category": "parse_mismatch",
+            "detail": f"ri_probe saw EMS echoed, SL reported ems=0 err={row.get('errname')}",
+            "sl": row,
+            "probes": probes,
+        }
+
     # Check if OpenSSL acting "exact as us" succeeds (points to a SecureTransport bug/quirk)
     p_exact = get_probe(
         "exact",
@@ -539,15 +551,6 @@ def classify_one(
             "-brief",
         ],
     )
-    if ems_api_present and ri_with.get("ems_echoed") and row.get("ems") == "0":
-        save_cache()
-        return {
-            "host": host,
-            "category": "parse_mismatch",
-            "detail": f"ri_probe saw EMS echoed, SL reported ems=0 err={row.get('errname')}",
-            "sl": row,
-            "probes": probes,
-        }
 
     if p_exact["ok"]:
         cat = "other_handshake_failure"
@@ -721,6 +724,19 @@ def run_regress(
     )
     _, new_rows = load_tsv(new_tsv)
 
+    requested_hosts: list[str] = []
+    for raw_line in hosts_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+        s = raw_line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if "," in s:
+            s = s.split(",", 1)[1].strip()
+        if s:
+            requested_hosts.append(s)
+
+    seen_new = {r["host"] for r in new_rows}
+    missing = [h for h in requested_hosts if h not in seen_new]
+
     fixed: list[tuple[str, str, str]] = []
     regressed: list[tuple[str, str, str]] = []
     still_fail: list[tuple[str, str, str]] = []
@@ -747,6 +763,7 @@ def run_regress(
         f"# Regression Diff ({out_dir.name} vs {baseline_dir.name})",
         "",
         f"- **Header:** `{meta.get('header', '')}`",
+        f"- **Requested:** {len(requested_hosts)} · **Reported:** {len(new_rows)} · **Missing:** {len(missing)}",
         f"- **Still OK:** {still_ok}",
         f"- **Fixed:** {len(fixed)}",
         f"- **Still failing:** {len(still_fail)}",
@@ -763,11 +780,16 @@ def run_regress(
         for h, old_i, new_i in regressed:
             summary.append(f"- `{h}` (was `{old_i}`) -> {new_i}")
         summary.append("")
+    if missing:
+        summary.append("## MISSING (omitted from probe output)")
+        for h in missing:
+            summary.append(f"- `{h}`")
+        summary.append("")
 
     diff_md = out_dir / "regression_diff.md"
     diff_md.write_text("\n".join(summary) + "\n", encoding="utf-8")
     print("\n".join(summary))
-    return 1 if regressed else 0
+    return 1 if (regressed or missing) else 0
 
 
 def main() -> int:

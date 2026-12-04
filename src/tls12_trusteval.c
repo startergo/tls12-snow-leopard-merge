@@ -118,6 +118,8 @@ typedef int   (*ECDSA_verify_fn)(int type, const unsigned char *dgst, int dgstle
 typedef int   (*OBJ_obj2nid_fn)(const void *obj);
 typedef int   (*X509_cmp_current_time_fn)(const void *asn1time);
 typedef int   (*X509_STORE_CTX_get_error_depth_fn)(void *ctx);
+typedef int   (*X509_check_ca_fn)(void *x);
+typedef int   (*X509_check_issued_fn)(void *issuer, void *subject);
 
 #ifndef NID_ecdsa_with_SHA256
 #define NID_ecdsa_with_SHA256 794
@@ -166,19 +168,21 @@ static int tls12_trust_time_ok(void *h, void *x)
  */
 static int tls12_trust_verify_ecdsa(void *h, void *subject, void *issuer)
 {
-    i2d_X509_CINF_fn        pi2d     = (i2d_X509_CINF_fn)dlsym(h, "i2d_X509_CINF");
-    X509_get_pubkey_fn      pGetPub  = (X509_get_pubkey_fn)dlsym(h, "X509_get_pubkey");
-    EVP_PKEY_free_fn        pPkFree  = (EVP_PKEY_free_fn)dlsym(h, "EVP_PKEY_free");
-    EVP_PKEY_get1_EC_KEY_fn pGetEC   = (EVP_PKEY_get1_EC_KEY_fn)dlsym(h, "EVP_PKEY_get1_EC_KEY");
-    EC_KEY_free_fn          pECFree  = (EC_KEY_free_fn)dlsym(h, "EC_KEY_free");
-    ECDSA_verify_fn         pECDSA   = (ECDSA_verify_fn)dlsym(h, "ECDSA_verify");
-    OBJ_obj2nid_fn          pObj2nid = (OBJ_obj2nid_fn)dlsym(h, "OBJ_obj2nid");
-    ASN1_STRING_data_fn     pStrData = (ASN1_STRING_data_fn)dlsym(h, "ASN1_STRING_data");
-    ASN1_STRING_length_fn   pStrLen  = (ASN1_STRING_length_fn)dlsym(h, "ASN1_STRING_length");
+    i2d_X509_CINF_fn        pi2d         = (i2d_X509_CINF_fn)dlsym(h, "i2d_X509_CINF");
+    X509_get_pubkey_fn      pGetPub      = (X509_get_pubkey_fn)dlsym(h, "X509_get_pubkey");
+    EVP_PKEY_free_fn        pPkFree      = (EVP_PKEY_free_fn)dlsym(h, "EVP_PKEY_free");
+    EVP_PKEY_get1_EC_KEY_fn pGetEC       = (EVP_PKEY_get1_EC_KEY_fn)dlsym(h, "EVP_PKEY_get1_EC_KEY");
+    EC_KEY_free_fn          pECFree      = (EC_KEY_free_fn)dlsym(h, "EC_KEY_free");
+    ECDSA_verify_fn         pECDSA       = (ECDSA_verify_fn)dlsym(h, "ECDSA_verify");
+    OBJ_obj2nid_fn          pObj2nid     = (OBJ_obj2nid_fn)dlsym(h, "OBJ_obj2nid");
+    ASN1_STRING_data_fn     pStrData     = (ASN1_STRING_data_fn)dlsym(h, "ASN1_STRING_data");
+    ASN1_STRING_length_fn   pStrLen      = (ASN1_STRING_length_fn)dlsym(h, "ASN1_STRING_length");
+    X509_check_ca_fn        pCheckCA     = (X509_check_ca_fn)dlsym(h, "X509_check_ca");
+    X509_check_issued_fn    pCheckIssued = (X509_check_issued_fn)dlsym(h, "X509_check_issued");
 
     if (!pi2d || !pGetPub || !pPkFree || !pGetEC || !pECFree || !pECDSA ||
-        !pObj2nid || !pStrData || !pStrLen)
-        return 0;
+        !pObj2nid || !pStrData || !pStrLen || !pCheckCA || !pCheckIssued)
+        return -1;
 
     struct tls12_x509_head *sx = (struct tls12_x509_head *)subject;
     if (!sx || !sx->cert_info || !sx->sig_alg || !sx->signature) return 0;
@@ -193,6 +197,12 @@ static int tls12_trust_verify_ecdsa(void *h, void *subject, void *issuer)
         case NID_ecdsa_with_SHA384: mdlen = CC_SHA384_DIGEST_LENGTH; break;
         case NID_ecdsa_with_SHA512: mdlen = CC_SHA512_DIGEST_LENGTH; break;
         default: return 0;
+    }
+
+    /* RFC 5280 issuer and CA constraints: an ordinary end-entity leaf key
+     * MUST NOT be treated as a CA issuer even if it signed subject. */
+    if (pCheckCA(issuer) <= 0 || pCheckIssued(issuer, subject) != 0) {
+        return -1;
     }
 
     unsigned char *tbs = NULL;
@@ -496,16 +506,6 @@ int tls12TrustEvaluateOpenSSL(CFArrayRef certs, const char *hostname, size_t hos
                 ok = 0;
             }
 
-            /* validity window on every cert we are vouching for */
-            if (ok) {
-                for (i = 0; i < nowned; i++) {
-                    if (!tls12_trust_time_ok(h, owned[i])) {
-                        tlsTrustLog("tls12TrustEvaluateOpenSSL: cert %d outside validity\n", i);
-                        ok = 0; break;
-                    }
-                }
-            }
-
             /* Check which unverified certs chain to a trusted anchor. The store
              * holds ONLY bundle anchors (peer certs ride the untrusted stack),
              * so anchoring can never succeed via store membership of a peer
@@ -573,9 +573,11 @@ int tls12TrustEvaluateOpenSSL(CFArrayRef certs, const char *hostname, size_t hos
                                     if (depth + 1 < cn) {
                                         void *issr = pSkValue(chn, depth + 1);
                                         if (tls12_trust_peer_index(issr, owned, nowned) < 0 &&
+                                            tls12_trust_time_ok(h, issr) &&
                                             tls12_trust_verify_ecdsa(h, subj, issr) == 1)
                                             uOk = 1;
-                                    } else if (tls12_trust_peer_index(subj, owned, nowned) < 0) {
+                                    } else if (tls12_trust_peer_index(subj, owned, nowned) < 0 &&
+                                               tls12_trust_time_ok(h, subj)) {
                                         /* terminal link is the store anchor's
                                          * own ECDSA self-signature */
                                         uOk = 1;
@@ -585,9 +587,10 @@ int tls12TrustEvaluateOpenSSL(CFArrayRef certs, const char *hostname, size_t hos
                                         if (abio) {
                                             void *ax;
                                             while ((ax = pPEM_read(abio, NULL, NULL, NULL)) != NULL) {
-                                                int r = tls12_trust_verify_ecdsa(h, subj, ax);
+                                                int r = (tls12_trust_time_ok(h, ax) &&
+                                                         tls12_trust_verify_ecdsa(h, subj, ax) == 1);
                                                 pX509_free(ax);
-                                                if (r == 1) { uOk = 1; break; }
+                                                if (r) { uOk = 1; break; }
                                             }
                                             pBIO_free(abio);
                                         }
@@ -609,75 +612,47 @@ int tls12TrustEvaluateOpenSSL(CFArrayRef certs, const char *hostname, size_t hos
                     }
                 }
                 if (anyAnchored) {
-                    /* Connectivity (RFC 5280 leaf-to-anchor path): starting at
-                     * the LEAF (located by SAN match against hostname), follow
-                     * verified issuer edges and require that at least one
-                     * ANCHORED top is reachable from the leaf.
-                     *
-                     * - Kills detached attacker cycles ({leaf -> A <-> B} +
-                     *   unrelated real anchored root): the BFS stays inside
-                     *   {leaf, A, B} and never reaches an anchored top.
-                     * - Allows servers that include an extra self-signed root
-                     *   or unused cross-cert (e.g. Let's Encrypt 5-cert chain
-                     *   ending with X2-by-X1 + self-signed X1, where X2 anchors
-                     *   against store X1 so peer X1 has no incoming edge). */
-                    int root = -1, ci, head = 0, tail = 0;
+                    /* Connectivity (RFC 5280 leaf-to-anchor path): MUST start
+                     * strictly at the handshake leaf (owned[0], per
+                     * SecTrustCreateWithCertificates and appleCdsa.c), NEVER an
+                     * arbitrary SAN-matching cert in the peer bag. Starting
+                     * from owned[0] binds the TLS handshake key to the anchored
+                     * chain; requiring time validity on every traversed node
+                     * guarantees the full leaf-to-anchor path is valid. */
+                    int root = 0, ci, head = 0, tail = 0;
                     int queue[64], seen[64];
+                    int leafReachedAnchor = 0;
                     for (ci = 0; ci < nowned; ci++) seen[ci] = 0;
-                    if (hostname && hostlen > 0) {
-                        for (ci = 0; ci < nowned && root < 0; ci++) {
-                            int idx = pExtByNID(owned[ci], NID_subject_alt_name, -1);
-                            void *ext = idx >= 0 ? pGetExt(owned[ci], idx) : NULL;
-                            void *os = ext ? pExtData(ext) : NULL;
-                            const unsigned char *der = os ? pStrData(os) : NULL;
-                            int derlen = os ? pStrLen(os) : 0;
-                            if (der && derlen > 0 &&
-                                tls12_san_matches(der, derlen, hostname, hostlen))
-                                root = ci;
-                        }
-                    }
-                    if (hostname && hostlen > 0 && root < 0) {
-                        /* no cert carries the expected hostname: the fatal SAN
-                         * check below would reject anyway; reject here with a
-                         * clearer message */
-                        tlsTrustLog("tls12TrustEvaluateOpenSSL: no cert SAN matches "
-                                    "hostname -- cannot locate leaf\n");
-                        result = -1;
-                    } else {
-                        int leafReachedAnchor = 0;
-                        if (root < 0) {
-                            /* non-SSL policy (no hostname): fall back to the
-                             * first cert */
-                            root = 0;
-                        }
+                    if (tls12_trust_time_ok(h, owned[root])) {
                         queue[tail++] = root;
                         seen[root] = 1;
-                        while (head < tail) {
-                            uint64_t bits = issuerBits[queue[head++]];
-                            int nb;
-                            for (nb = 0; nb < nowned; nb++)
-                                if (((bits >> nb) & 1) && !seen[nb]) {
-                                    seen[nb] = 1;
-                                    queue[tail++] = nb;
-                                }
-                        }
-                        for (ui = 0; ui < unver; ui++) {
-                            if (topAnchored[ui] && seen[unverIdx[ui]]) {
-                                leafReachedAnchor = 1;
-                                break;
+                    }
+                    while (head < tail) {
+                        uint64_t bits = issuerBits[queue[head++]];
+                        int nb;
+                        for (nb = 0; nb < nowned; nb++)
+                            if (((bits >> nb) & 1) && !seen[nb] &&
+                                tls12_trust_time_ok(h, owned[nb])) {
+                                seen[nb] = 1;
+                                queue[tail++] = nb;
                             }
+                    }
+                    for (ui = 0; ui < unver; ui++) {
+                        if (topAnchored[ui] && seen[unverIdx[ui]]) {
+                            leafReachedAnchor = 1;
+                            break;
                         }
-                        if (leafReachedAnchor) {
-                            result = 0;
-                            tlsTrustLog("tls12TrustEvaluateOpenSSL: chain VALID via "
-                                        "manual ECDSA-SHA2 verification (%d EC link(s), "
-                                        "leaf %d reaches anchored top %d)\n",
-                                        ecLinks, root, unverIdx[ui]);
-                        } else {
-                            tlsTrustLog("tls12TrustEvaluateOpenSSL: leaf (cert %d) does "
-                                        "not reach any anchored top -- rejecting\n", root);
-                            result = -1;
-                        }
+                    }
+                    if (leafReachedAnchor) {
+                        result = 0;
+                        tlsTrustLog("tls12TrustEvaluateOpenSSL: chain VALID via "
+                                    "manual ECDSA-SHA2 verification (%d EC link(s), "
+                                    "handshake leaf 0 reaches anchored top %d)\n",
+                                    ecLinks, unverIdx[ui]);
+                    } else {
+                        tlsTrustLog("tls12TrustEvaluateOpenSSL: handshake leaf (cert 0) "
+                                    "does not reach any anchored top -- rejecting\n");
+                        result = -1;
                     }
                 } else {
                     tlsTrustLog("tls12TrustEvaluateOpenSSL: EC links OK but no trusted anchor\n");
@@ -691,33 +666,31 @@ int tls12TrustEvaluateOpenSSL(CFArrayRef certs, const char *hostname, size_t hos
         }
     }
 
-    /* hostname (SAN dNSName) check.
-     * NOTE: cannot assume owned[0] is the leaf -- the SSL-path twin measured the
-     * cert list arriving intermediate-first on cnn.com. Checking only owned[0]
-     * would test the wrong cert and, since this check is FATAL here (unlike the
-     * advisory one in tls12_chainverify.c), would reject a valid chain. Try every
-     * cert and accept if any one presents a matching SAN: only the leaf carries
-     * the server's dNSName, so a match unambiguously identifies it. */
+    /* Hostname (SAN dNSName) check STRICTLY on the handshake leaf (owned[0]).
+     * Per SecTrustCreateWithCertificates (and appleCdsa.c:1280-1295), index 0
+     * is always the peer leaf certificate whose key authenticated the TLS
+     * handshake. Checking any other cert in the bag would allow a MITM to
+     * present a public victim cert alongside an attacker leaf. */
     if (result == 0 && hostname && hostlen > 0) {
         int hostOK = 0;
-        int ci;
-        for (ci = 0; ci < nowned && !hostOK; ci++) {
-            int idx = pExtByNID(owned[ci], NID_subject_alt_name, -1);
-            if (idx < 0) continue;
-            void *ext = pGetExt(owned[ci], idx);
-            if (!ext) continue;
-            void *os = pExtData(ext);
-            if (!os) continue;
-            const unsigned char *der = pStrData(os);
-            int derlen = pStrLen(os);
-            if (der && derlen > 0)
-                hostOK = tls12_san_matches(der, derlen, hostname, hostlen);
+        int idx = pExtByNID(leafX, NID_subject_alt_name, -1);
+        if (idx >= 0) {
+            void *ext = pGetExt(leafX, idx);
+            if (ext) {
+                void *os = pExtData(ext);
+                if (os) {
+                    const unsigned char *der = pStrData(os);
+                    int derlen = pStrLen(os);
+                    if (der && derlen > 0)
+                        hostOK = tls12_san_matches(der, derlen, hostname, hostlen);
+                }
+            }
         }
         if (!hostOK) {
-            tlsTrustLog("tls12TrustEvaluateOpenSSL: no cert SAN matched host\n");
+            tlsTrustLog("tls12TrustEvaluateOpenSSL: leaf cert SAN did not match host\n");
             result = -1;
         } else {
-            tlsTrustLog("tls12TrustEvaluateOpenSSL: SAN matched host\n");
+            tlsTrustLog("tls12TrustEvaluateOpenSSL: leaf cert SAN matched host\n");
         }
     }
 

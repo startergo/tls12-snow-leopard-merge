@@ -74,7 +74,8 @@ echo "  abtd=$(nm "$X" 2>/dev/null|grep -c KeychainImpl15aboutToDestruct)" \
      "gcm=$(nm "$X" 2>/dev/null|grep -c SSLCipherAES_128_GCM)" \
      "getSessionInfo=$(nm "$X" 2>/dev/null|grep -c getSessionInfo)" \
      "tls12=$(nm "$X" 2>/dev/null|grep -c Tls12Callouts)" \
-     "ems=$(nm "$X" 2>/dev/null|grep -c SSLInternalGetNegotiatedExtensions)" \
+     "ems=$(nm "$X" 2>/dev/null|grep -c SSLRetrieveSessionEMS)" \
+     "extSpi=$(nm "$X" 2>/dev/null|grep -c SSLInternalGetNegotiatedExtensions)" \
      "hmacLegacy=$(nm "$X" 2>/dev/null|grep -c hmacLegacy)"
 rm -f "$X"
 D=$(mktemp -t tls12inst); lipo -thin x86_64 "$DAEMON" -output "$D" 2>/dev/null || cp "$DAEMON" "$D"

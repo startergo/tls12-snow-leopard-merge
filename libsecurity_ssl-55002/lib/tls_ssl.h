@@ -124,8 +124,9 @@ extern const SslTlsCallouts	Ssl3Callouts;
 extern const SslTlsCallouts	Tls1Callouts;
 extern const SslTlsCallouts	Tls12Callouts;	/* ADD — tls12Callouts.c */
 
-/* Record write routines — ssl3WriteRecord is shared by SSL3/TLS1.0/1.1;
- * tls12WriteRecord prepends the explicit IV required by TLS 1.1/1.2 CBC. */
+/* Record write routines — ssl3WriteRecord handles SSLv3 (and pre-cipher
+ * handshake records); tls12WriteRecord handles TLS 1.0 (implicit IV),
+ * TLS 1.1/1.2 CBC (RFC 4346/5246 §6.2.3.2 explicit IV), and TLS 1.2 GCM. */
 OSStatus ssl3WriteRecord(SSLRecord rec, SSLContext *ctx);
 OSStatus tls12WriteRecord(SSLRecord rec, SSLContext *ctx);	/* ADD — explicit IV */
 

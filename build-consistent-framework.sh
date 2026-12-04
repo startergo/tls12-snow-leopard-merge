@@ -1504,6 +1504,7 @@ if [ "$STAGE" = "all" ] || [ "$STAGE" = "relink" ]; then
     echo "  Security.exp: refreshed $(wc -l < "$VM/Security.exp" | tr -d ' ') exported symbol(s)"
   else
     rm -f "$VM/Security.exp.new"
+    echo "  WARN could not regenerate Security.exp; keeping the existing list"
   fi
   # link-fat-framework.sh links BOTH arches with the current recipe
   # (no -dead_strip, per-arch force_load of client-ONLY securityd_client, -lbsm)

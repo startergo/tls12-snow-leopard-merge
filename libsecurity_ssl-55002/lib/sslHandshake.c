@@ -501,6 +501,11 @@ SSLAdvanceHandshake(SSLHandshakeType processed, SSLContext *ctx)
 						SSLFatalSessionAlert(SSL_AlertHandshakeFail, ctx);
 						return errSSLNegotiation;
 					}
+					if (!ctx->emsNegotiated) {
+						/* RFC 7627 §5.3: continuing a resumed non-EMS session MUST NOT
+						 * allow renegotiation on this connection. */
+						ctx->secureRenegotiation = false;
+					}
 					sslLogResumSessDebug("===RESUMING SSL3 client-side session");
                     if ((err = SSLInstallSessionFromData(ctx->resumableSession,
 							ctx)) != 0 ||

@@ -68,7 +68,7 @@ def build_client_hello(
 
     exts = bytearray()
     if host:
-        hb = host.encode("ascii")
+        hb = host.encode("idna")
         sni_entry = struct.pack("!BH", 0, len(hb)) + hb
         exts += _ext(EXT_SERVER_NAME, struct.pack("!H", len(sni_entry)) + sni_entry)
 
@@ -198,14 +198,25 @@ def probe_host(
         ems_echoed = False
         ri_echoed = False
         ri_len: int | None = None
-        if off + 2 <= len(sh):
+        if off < len(sh):
+            if off + 2 > len(sh):
+                out["error"] = "truncated_extension_length"
+                return out
             ext_total = struct.unpack("!H", sh[off : off + 2])[0]
             off += 2
-            end = min(len(sh), off + ext_total)
-            while off + 4 <= end:
+            end = off + ext_total
+            if end != len(sh):
+                out["error"] = "invalid_extension_vector_length"
+                return out
+            while off < end:
+                if off + 4 > end:
+                    out["error"] = "truncated_extension"
+                    return out
                 et, el = struct.unpack("!HH", sh[off : off + 4])
                 off += 4
-                eb = sh[off : off + el]
+                if off + el > end:
+                    out["error"] = "invalid_extension_length"
+                    return out
                 off += el
                 exts.append(et)
                 if et == EXT_EXTENDED_MASTER_SECRET and el == 0:
@@ -227,7 +238,7 @@ def probe_host(
             }
         )
         return out
-    except (OSError, EOFError) as e:
+    except (OSError, EOFError, UnicodeError) as e:
         out["error"] = f"io:{e}"
         return out
     finally:
