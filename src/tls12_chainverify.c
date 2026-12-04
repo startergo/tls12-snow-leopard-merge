@@ -38,8 +38,12 @@
 #include <dlfcn.h>
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <ctype.h>
 #include <pthread.h>
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <netdb.h>
 
 #define LIBCRYPTO_PATH   "/usr/lib/libcrypto.0.9.8.dylib"
 #define ANCHOR_BUNDLE    "/usr/local/SecurityPieces/ssl_anchors.pem"
@@ -258,13 +262,50 @@ static int hostname_matches(const char *pattern, size_t plen,
  * We do a flat scan for 0x82 <len> <bytes> which is sufficient for dNSName
  * (dNSName is primitive; other GeneralName forms we skip).
  */
+/* Parse a textual IPv4/IPv6 address into its 4/16-byte binary form.
+ * Returns address family (AF_INET / AF_INET6) or 0 if `host` is not an IP. */
+static int host_to_ip(const char *host, size_t hlen, unsigned char *out, size_t out_sz)
+{
+    char buf[64];
+    struct addrinfo hints, *res = NULL;
+    int rc;
+
+    if (hlen == 0 || hlen >= sizeof(buf) || out_sz < 16) return 0;
+    memcpy(buf, host, hlen);
+    buf[hlen] = '\0';
+    /* Only literals: no DNS names ever reach here. */
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_flags = AI_NUMERICHOST;
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    rc = getaddrinfo(buf, NULL, &hints, &res);
+    if (rc != 0 || res == NULL) return 0;
+    if (res->ai_family == AF_INET && res->ai_addrlen >= (socklen_t)sizeof(struct sockaddr_in)) {
+        memcpy(out, &((const struct sockaddr_in *)res->ai_addr)->sin_addr, 4);
+    } else if (res->ai_family == AF_INET6 && res->ai_addrlen >= (socklen_t)sizeof(struct sockaddr_in6)) {
+        memcpy(out, &((const struct sockaddr_in6 *)res->ai_addr)->sin6_addr, 16);
+    } else {
+        freeaddrinfo(res);
+        return 0;
+    }
+    rc = res->ai_family;
+    freeaddrinfo(res);
+    return rc;
+}
+
 static int san_der_matches_host(const unsigned char *der, int derlen,
                                 const char *host, size_t hlen)
 {
     int i = 0;
+    unsigned char ipbuf[16];
+    int ipfam = 0;
+    size_t iplen = 0;
     /* Expect outer SEQUENCE; skip its tag+len to get to the elements, but a
      * flat scan for 0x82 is robust because dNSName primitive tag 0x82 won't
      * collide with SEQUENCE(0x30)/other constructed tags at element starts. */
+    ipfam = host_to_ip(host, hlen, ipbuf, sizeof(ipbuf));
+    if (ipfam == AF_INET) iplen = 4;
+    else if (ipfam == AF_INET6) iplen = 16;
     while (i + 2 <= derlen) {
         unsigned char tag = der[i];
         int len;
@@ -281,7 +322,14 @@ static int san_der_matches_host(const unsigned char *der, int derlen,
             for (k = 0; k < nb; k++) len = (len << 8) | der[i+2+k];
             lenbytes = 1 + nb;
         }
-        if (tag == 0x82) {
+        if (tag == 0x87 && iplen > 0) {
+            /* iPAddress (GeneralName tag [7], primitive OCTET STRING) */
+            int off = i + 1 + lenbytes;
+            if ((size_t)len == iplen && off + len <= derlen &&
+                memcmp(der + off, ipbuf, iplen) == 0)
+                return 1;
+            i = i + 1 + lenbytes + (len > 0 ? len : 0);
+        } else if (tag == 0x82 && iplen == 0) {
             int off = i + 1 + lenbytes;
             if (off + len <= derlen && len > 0) {
                 if (hostname_matches((const char *)(der + off), (size_t)len,

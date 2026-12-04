@@ -720,6 +720,7 @@ static char **read_hosts(FILE *fp, size_t *count_out)
 
     while (fgets(line, sizeof(line), fp)) {
         char *p = line;
+        char *dup;
         while (*p && isspace((unsigned char)*p)) p++;
         if (*p == '\0' || *p == '#') continue;
         char *end = p + strlen(p);
@@ -732,15 +733,24 @@ static char **read_hosts(FILE *fp, size_t *count_out)
         if (n == cap) {
             cap *= 2;
             char **nl = (char **)realloc(list, cap * sizeof(char *));
-            if (!nl) break;
+            if (!nl) goto oom;
             list = nl;
         }
-        char *dup = strdup(p);
-        if (!dup) break;
+        dup = strdup(p);
+        if (!dup) goto oom;
         list[n++] = dup;
     }
     *count_out = n;
     return list;
+
+oom:
+    /* Allocation failure: never return a partial list -- the regression gate
+     * must not silently probe a subset of the requested hosts. */
+    fprintf(stderr, "tls_probe: out of memory while reading hosts\n");
+    while (n > 0) free(list[--n]);
+    free(list);
+    *count_out = 0;
+    return NULL;
 }
 
 static void usage(const char *prog)
