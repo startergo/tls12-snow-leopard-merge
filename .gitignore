@@ -1,2 +1,7 @@
 config.sh
 .vscode/
+tools/runs/
+tools/tranco_cache/
+tools/__pycache__/
+# generated at STAGE=all from src/tls12_trusteval.c (build-consistent-framework.sh install_our_source)
+libsecurity_keychain-55017/lib/tls12_trusteval.c
