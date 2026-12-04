@@ -47,12 +47,12 @@ build_arch() {
 
   cp "$archive" "$archive.pressl.$(date +%s)" && log "  backed up $SYMDIR/security_ssl"
 
-  local objdir="/tmp/ssl_patched_${ARCH}"
-  rm -rf "$objdir" && mkdir -p "$objdir"
+  local objdir
+  objdir=$(mktemp -d "/tmp/ssl_patched_${ARCH}.XXXXXX") || { log "  mktemp failed"; return 1; }
   local objs=""
   for base in $OBJS_SRC; do
     local src="$LIB/$base.c"
-    [ -f "$src" ] || { log "  source missing: $src"; return 1; }
+    [ -f "$src" ] || { log "  source missing: $src"; rm -rf "$objdir"; return 1; }
     local obj="$objdir/${base}.o"
     log "  compiling $base.c ($ARCH)..."
     arch -$ARCH /usr/bin/gcc -arch $ARCH $CFLAGS $INCS $FRAMEWORKS -c "$src" -o "$obj" > "/tmp/ssl_${base}_$ARCH.log" 2>&1
@@ -61,6 +61,7 @@ build_arch() {
     if [ $rc -ne 0 ]; then
       log "    --- errors (last 20) ---"
       tail -20 "/tmp/ssl_${base}_$ARCH.log" | sed 's/^/      /' | tee -a "$OUT"
+      rm -rf "$objdir"
       return 1
     fi
     objs="$objs $obj"
@@ -70,7 +71,12 @@ build_arch() {
   for base in $OBJS_SRC; do
     arch -$ARCH /usr/bin/ar d "$archive" "${base}_${ARCH}.o" 2>/dev/null || true
   done
-  arch -$ARCH /usr/bin/ar r "$archive" $objs 2>>"$OUT"
+  if ! arch -$ARCH /usr/bin/ar r "$archive" $objs 2>>"$OUT"; then
+    log "  ar r failed for $archive"
+    rm -rf "$objdir"
+    return 1
+  fi
+  rm -rf "$objdir"
   arch -$ARCH /usr/bin/ranlib "$archive" 2>/dev/null || true
   log "  merged: $OBJS_SRC into $SYMDIR/security_ssl"
   log "  tls12ExtractRSAPubKey in archive: $(nm "$archive" 2>/dev/null | grep -c tls12ExtractRSAPubKey)"
