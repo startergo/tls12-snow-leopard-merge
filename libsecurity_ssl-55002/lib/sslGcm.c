@@ -34,10 +34,11 @@ static void xor_block(uint8_t *dst, const uint8_t *a, const uint8_t *b) {
  * GHASH multiplication in GF(2^128):  Z = X * Y  (mod the GCM polynomial).
  * Bitwise "shift-and-add" reference algorithm (NIST SP 800-38D, Alg. 1).
  * R = 0xe1000000000000000000000000000000 (the reduction constant).
- * Not constant-time, but correct and dependency-free. Performance is fine
- * for TLS record sizes on this use case.
+ * Not constant-time. Kept only as the reference the table-driven GHASH below
+ * is checked against (tests/ghash-table-check.c); not used by TLS.
  */
-static void gf_mult(const uint8_t *X, const uint8_t *Y, uint8_t *out) {
+#ifdef SSL_GCM_BITWISE_REFERENCE
+void sslGcmBitwiseMult(const uint8_t *X, const uint8_t *Y, uint8_t *out) {
     uint8_t Z[16];
     uint8_t V[16];
     memset(Z, 0, 16);
@@ -62,15 +63,100 @@ static void gf_mult(const uint8_t *X, const uint8_t *Y, uint8_t *out) {
     }
     memcpy(out, Z, 16);
 }
+#endif /* SSL_GCM_BITWISE_REFERENCE */
+
+/*
+ * Table-driven GHASH (Shoup's 4-bit method, as in OpenSSL's gcm_init_4bit /
+ * gcm_gmult_4bit). The bitwise gf_mult above costs 128 shift+xor rounds per
+ * 16-byte block and dominated TLS throughput (Safari at 100% CPU in gf_mult
+ * when downloading over AES-GCM). With a 16-entry table of H multiples the
+ * multiply is 32 nibble steps of 64-bit shifts and table xors: roughly an order
+ * of magnitude faster. The table is built once per record from H. Same results
+ * bit-for-bit (verified against gf_mult on random inputs, tools in
+ * tests/ghash-table-check.c).
+ */
+typedef struct { uint64_t hi, lo; } u128;
+
+static const uint64_t rem_4bit[16] = {
+    (uint64_t)0x0000 << 48, (uint64_t)0x1C20 << 48, (uint64_t)0x3840 << 48, (uint64_t)0x2460 << 48,
+    (uint64_t)0x7080 << 48, (uint64_t)0x6CA0 << 48, (uint64_t)0x48C0 << 48, (uint64_t)0x54E0 << 48,
+    (uint64_t)0xE100 << 48, (uint64_t)0xFD20 << 48, (uint64_t)0xD940 << 48, (uint64_t)0xC560 << 48,
+    (uint64_t)0x9180 << 48, (uint64_t)0x8DA0 << 48, (uint64_t)0xA9C0 << 48, (uint64_t)0xB5E0 << 48
+};
+
+static uint64_t load_be64(const uint8_t *p) {
+    return ((uint64_t)p[0] << 56) | ((uint64_t)p[1] << 48) | ((uint64_t)p[2] << 40) | ((uint64_t)p[3] << 32) |
+           ((uint64_t)p[4] << 24) | ((uint64_t)p[5] << 16) | ((uint64_t)p[6] << 8)  |  (uint64_t)p[7];
+}
+
+static void store_be64(uint8_t *p, uint64_t v) {
+    for (int i = 7; i >= 0; i--) { p[i] = (uint8_t)v; v >>= 8; }
+}
+
+static void ghash_init_table(u128 Htable[16], const uint8_t *H) {
+    u128 V;
+    V.hi = load_be64(H);
+    V.lo = load_be64(H + 8);
+    Htable[0].hi = 0; Htable[0].lo = 0;
+    Htable[8] = V;
+    for (int i = 4; i > 0; i >>= 1) {
+        uint64_t T = (uint64_t)0xe100000000000000ULL & (0 - (V.lo & 1));
+        V.lo = (V.hi << 63) | (V.lo >> 1);
+        V.hi = (V.hi >> 1) ^ T;
+        Htable[i] = V;
+    }
+    for (int i = 2; i < 16; i <<= 1) {
+        for (int j = 1; j < i; j++) {
+            Htable[i + j].hi = Htable[i].hi ^ Htable[j].hi;
+            Htable[i + j].lo = Htable[i].lo ^ Htable[j].lo;
+        }
+    }
+}
+
+/* Xi = Xi * H using the precomputed table. */
+static void ghash_gmult_4bit(uint8_t *Xi, const u128 Htable[16]) {
+    u128 Z;
+    int cnt = 15;
+    size_t rem, nlo, nhi;
+
+    nlo = Xi[15];
+    nhi = nlo >> 4;
+    nlo &= 0xf;
+    Z.hi = Htable[nlo].hi;
+    Z.lo = Htable[nlo].lo;
+
+    for (;;) {
+        rem = (size_t)Z.lo & 0xf;
+        Z.lo = (Z.hi << 60) | (Z.lo >> 4);
+        Z.hi = (Z.hi >> 4) ^ rem_4bit[rem];
+        Z.hi ^= Htable[nhi].hi;
+        Z.lo ^= Htable[nhi].lo;
+
+        if (--cnt < 0)
+            break;
+
+        nlo = Xi[cnt];
+        nhi = nlo >> 4;
+        nlo &= 0xf;
+
+        rem = (size_t)Z.lo & 0xf;
+        Z.lo = (Z.hi << 60) | (Z.lo >> 4);
+        Z.hi = (Z.hi >> 4) ^ rem_4bit[rem];
+        Z.hi ^= Htable[nlo].hi;
+        Z.lo ^= Htable[nlo].lo;
+    }
+    store_be64(Xi, Z.hi);
+    store_be64(Xi + 8, Z.lo);
+}
 
 /* GHASH: process `len` bytes of data into the running hash Y (16 bytes).
- * Caller pads partial final blocks with zeros (handled here). H is the hash key. */
-static void ghash_update(uint8_t *Y, const uint8_t *H, const uint8_t *data, size_t len) {
+ * Caller pads partial final blocks with zeros (handled here). */
+static void ghash_update(uint8_t *Y, const u128 Htable[16], const uint8_t *data, size_t len) {
     uint8_t block[16];
     size_t i = 0;
     while (i + 16 <= len) {
         xor_block(Y, Y, data + i);
-        gf_mult(Y, H, Y);
+        ghash_gmult_4bit(Y, Htable);
         i += 16;
     }
     if (i < len) {
@@ -78,7 +164,7 @@ static void ghash_update(uint8_t *Y, const uint8_t *H, const uint8_t *data, size
         memset(block, 0, 16);
         memcpy(block, data + i, rem);
         xor_block(Y, Y, block);
-        gf_mult(Y, H, Y);
+        ghash_gmult_4bit(Y, Htable);
     }
 }
 
@@ -138,12 +224,14 @@ static void ghash_full(const uint8_t *H,
                        const uint8_t *ct,  size_t ctLen,
                        uint8_t *S) {
     uint8_t lb[16];
+    u128 Htable[16];
+    ghash_init_table(Htable, H);
     memset(S, 0, 16);
-    ghash_update(S, H, aad, aadLen);
-    ghash_update(S, H, ct,  ctLen);
+    ghash_update(S, Htable, aad, aadLen);
+    ghash_update(S, Htable, ct,  ctLen);
     len_block((uint64_t)aadLen, (uint64_t)ctLen, lb);
     xor_block(S, S, lb);
-    gf_mult(S, H, S);
+    ghash_gmult_4bit(S, Htable);
 }
 
 /*
