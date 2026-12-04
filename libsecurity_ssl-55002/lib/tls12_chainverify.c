@@ -23,8 +23,9 @@
  *
  * SECURITY: This does not weaken validation. libcrypto's X509_verify_cert does
  * full signature + validity-period + chain-to-trusted-anchor checking
- * independently; we additionally enforce hostname (SAN dNSName, wildcard-aware)
- * against ctx->peerDomainName. A chain that is genuinely invalid still fails.
+ * independently; we additionally enforce hostname/IP identity (SAN dNSName
+ * wildcard-aware for DNS hosts, SAN iPAddress for IPv4/IPv6 literals) against
+ * ctx->peerDomainName. A chain that is genuinely invalid still fails.
  * We only substitute a *working* validator (libcrypto, EC-capable) for the
  * *broken* one (CSSM TP, EC-incapable) for the single specific error the TP
  * raises when it cannot parse a modern cert.
@@ -254,14 +255,6 @@ static int hostname_matches(const char *pattern, size_t plen,
     return 0;
 }
 
-/*
- * Scan a subjectAltName extension's raw DER for dNSName (context tag [2],
- * 0x82) entries and test each against host. Returns 1 on match.
- * SAN DER = SEQUENCE { GeneralName ... }; GeneralName dNSName = [2] IA5String,
- * i.e. primitive context tag 0x82, then length, then the ASCII bytes.
- * We do a flat scan for 0x82 <len> <bytes> which is sufficient for dNSName
- * (dNSName is primitive; other GeneralName forms we skip).
- */
 /* Parse a textual IPv4/IPv6 address into its 4/16-byte binary form.
  * Returns address family (AF_INET / AF_INET6) or 0 if `host` is not an IP. */
 static int host_to_ip(const char *host, size_t hlen, unsigned char *out, size_t out_sz)
@@ -273,7 +266,7 @@ static int host_to_ip(const char *host, size_t hlen, unsigned char *out, size_t 
     if (hlen == 0 || hlen >= sizeof(buf) || out_sz < 16) return 0;
     memcpy(buf, host, hlen);
     buf[hlen] = '\0';
-    /* Only literals: no DNS names ever reach here. */
+    /* AI_NUMERICHOST makes getaddrinfo skip DNS lookup for non-IP hosts. */
     memset(&hints, 0, sizeof(hints));
     hints.ai_flags = AI_NUMERICHOST;
     hints.ai_family = AF_UNSPEC;
@@ -293,57 +286,81 @@ static int host_to_ip(const char *host, size_t hlen, unsigned char *out, size_t 
     return rc;
 }
 
-static int san_der_matches_host(const unsigned char *der, int derlen,
-                                const char *host, size_t hlen)
+static int read_der_tlv(const unsigned char *der, int end, int pos,
+                        unsigned char *tag_out, int *val_off_out, int *val_len_out)
 {
-    int i = 0;
+    int len, lenbytes;
+    if (pos + 2 > end) return -1;
+    *tag_out = der[pos];
+    if ((der[pos + 1] & 0x80) == 0) {
+        len = der[pos + 1];
+        lenbytes = 1;
+    } else {
+        int nb = der[pos + 1] & 0x7f;
+        int k;
+        if (nb < 1 || nb > 3 || pos + 2 + nb > end) return -1;
+        len = 0;
+        for (k = 0; k < nb; k++) len = (len << 8) | der[pos + 2 + k];
+        lenbytes = 1 + nb;
+    }
+    if (len < 0 || pos + 1 + lenbytes + len > end) return -1;
+    *val_off_out = pos + 1 + lenbytes;
+    *val_len_out = len;
+    return 0;
+}
+
+/*
+ * Match a subjectAltName extension's raw DER (GeneralNames ::= SEQUENCE OF
+ * GeneralName) against `host`:
+ *   - IPv4/IPv6 literals match direct-child iPAddress entries (tag 0x87,
+ *     4 or 16 raw bytes).
+ *   - DNS hostnames match direct-child dNSName entries (tag 0x82, case-
+ *     insensitive with a single leading wildcard).
+ * Only direct children of the outer GeneralNames SEQUENCE are inspected;
+ * constructed GeneralName forms such as otherName (0xa0) or directoryName
+ * (0xa4) are skipped as opaque elements so nested 0x82/0x87 bytes cannot
+ * spoof a match. Shared with tls12_trusteval.c across the framework link
+ * (same cross-archive linkage pattern as tls12_libcrypto_handle).
+ */
+int tls12_san_der_matches_host(const unsigned char *der, int derlen,
+                               const char *host, size_t hlen)
+{
+    unsigned char seq_tag;
+    int pos, seq_end, seq_len;
     unsigned char ipbuf[16];
-    int ipfam = 0;
+    int ipfam;
     size_t iplen = 0;
-    /* Expect outer SEQUENCE; skip its tag+len to get to the elements, but a
-     * flat scan for 0x82 is robust because dNSName primitive tag 0x82 won't
-     * collide with SEQUENCE(0x30)/other constructed tags at element starts. */
+
+    if (!der || derlen < 2 || !host || hlen == 0) return 0;
+
+    /* Unwrap the single outer GeneralNames SEQUENCE (tag 0x30). */
+    if (read_der_tlv(der, derlen, 0, &seq_tag, &pos, &seq_len) != 0 ||
+        seq_tag != 0x30) {
+        return 0;
+    }
+    seq_end = pos + seq_len;
+
     ipfam = host_to_ip(host, hlen, ipbuf, sizeof(ipbuf));
-    if (ipfam == AF_INET) iplen = 4;
+    if (ipfam == AF_INET)       iplen = 4;
     else if (ipfam == AF_INET6) iplen = 16;
-    while (i + 2 <= derlen) {
-        unsigned char tag = der[i];
-        int len;
-        int lenbytes = 0;
-        if (i + 1 >= derlen) break;
-        if ((der[i+1] & 0x80) == 0) {
-            len = der[i+1];
-            lenbytes = 1;
-        } else {
-            int nb = der[i+1] & 0x7f;
-            int k;
-            if (nb < 1 || nb > 3 || i + 2 + nb > derlen) { i++; continue; }
-            len = 0;
-            for (k = 0; k < nb; k++) len = (len << 8) | der[i+2+k];
-            lenbytes = 1 + nb;
+
+    /* Walk direct GeneralName children only -- never descend into constructed
+     * alternatives (e.g. otherName 0xa0). */
+    while (pos < seq_end) {
+        unsigned char tag;
+        int off, len;
+        if (read_der_tlv(der, seq_end, pos, &tag, &off, &len) != 0) {
+            return 0;
         }
         if (tag == 0x87 && iplen > 0) {
-            /* iPAddress (GeneralName tag [7], primitive OCTET STRING) */
-            int off = i + 1 + lenbytes;
-            if ((size_t)len == iplen && off + len <= derlen &&
-                memcmp(der + off, ipbuf, iplen) == 0)
+            if ((size_t)len == iplen && memcmp(der + off, ipbuf, iplen) == 0)
                 return 1;
-            i = i + 1 + lenbytes + (len > 0 ? len : 0);
         } else if (tag == 0x82 && iplen == 0) {
-            int off = i + 1 + lenbytes;
-            if (off + len <= derlen && len > 0) {
-                if (hostname_matches((const char *)(der + off), (size_t)len,
-                                     host, hlen))
-                    return 1;
-            }
-            i = i + 1 + lenbytes + (len > 0 ? len : 0);
-        } else if (tag == 0x30 || tag == 0xa0) {
-            /* constructed: descend into contents */
-            i = i + 1 + lenbytes;
-        } else {
-            /* primitive we don't care about: skip over it */
-            i = i + 1 + lenbytes + (len > 0 ? len : 0);
+            if (len > 0 && hostname_matches((const char *)(der + off), (size_t)len,
+                                            host, hlen))
+                return 1;
         }
+        pos = off + len;
     }
     return 0;
 }
@@ -976,7 +993,7 @@ OSStatus sslVerifyCertChainOpenSSL(SSLContext *ctx,
         }
     }
 
-    /* ---- 4. hostname check (SAN dNSName, wildcard-aware) on handshake leaf ---- */
+    /* ---- 4. hostname/IP check (SAN dNSName / iPAddress) on handshake leaf ---- */
     if (result == noErr && ctx->peerDomainName && ctx->peerDomainNameLen > 0) {
         int idx = pExtByNID(leafX, NID_subject_alt_name, -1);
         int hostOK = 0;
@@ -988,7 +1005,7 @@ OSStatus sslVerifyCertChainOpenSSL(SSLContext *ctx,
                     const unsigned char *der = pStrData(os);
                     int derlen = pStrLen(os);
                     if (der && derlen > 0) {
-                        hostOK = san_der_matches_host(der, derlen,
+                        hostOK = tls12_san_der_matches_host(der, derlen,
                                      ctx->peerDomainName, ctx->peerDomainNameLen);
                     }
                 }

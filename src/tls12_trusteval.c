@@ -19,7 +19,9 @@
  *
  * SECURITY: no weakening. libcrypto X509_verify_cert does full signature +
  * validity-period + chain-to-trusted-anchor checking against the same anchor
- * bundle; we additionally enforce hostname (SAN dNSName, wildcard-aware). A
+ * bundle; we additionally enforce hostname/IP identity (SAN dNSName
+ * wildcard-aware for DNS hosts, SAN iPAddress for IPv4/IPv6 literals via the
+ * shared tls12_san_der_matches_host helper in tls12_chainverify.c). A
  * genuinely invalid chain still fails. We only substitute a *working* validator
  * (libcrypto, EC-capable) for the *broken* CSSM TP, and ONLY when the TP raised
  * the specific "can't parse this cert" error.
@@ -35,9 +37,6 @@
 #include <stdio.h>
 #include <ctype.h>
 #include <stdint.h>
-#include <sys/types.h>
-#include <sys/socket.h>
-#include <netdb.h>
 
 #define LIBCRYPTO_PATH   "/usr/lib/libcrypto.0.9.8.dylib"
 #define ANCHOR_BUNDLE    "/usr/local/SecurityPieces/ssl_anchors.pem"
@@ -53,6 +52,11 @@
  * cross-archive reference. Returns the cached libcrypto handle on success,
  * NULL if init failed (callers must fail closed on NULL). */
 extern void *tls12_libcrypto_handle(void);
+
+/* Shared SAN DER matcher (direct-child dNSName 0x82 for DNS hosts, iPAddress
+ * 0x87 for IPv4/IPv6 literals) defined in tls12_chainverify.c. */
+extern int tls12_san_der_matches_host(const unsigned char *der, int derlen,
+                                      const char *host, size_t hlen);
 
 /* ---- libcrypto function typedefs (opaque void* handles; never deref) ---- */
 typedef void *(*d2i_X509_fn)(void **px, const unsigned char **in, long len);
@@ -238,106 +242,6 @@ static int tls12_trust_verify_ecdsa(void *h, void *subject, void *issuer)
         pPkFree(pkey);
     }
     return rc;
-}
-
-/* Parse a textual IPv4/IPv6 address into its 4/16-byte binary form.
- * Returns address family (AF_INET / AF_INET6) or 0 if `host` is not an IP. */
-static int tls12_host_to_ip(const char *host, size_t hlen, unsigned char *out, size_t out_sz)
-{
-    char buf[64];
-    struct addrinfo hints, *res = NULL;
-    int rc;
-
-    if (hlen == 0 || hlen >= sizeof(buf) || out_sz < 16) return 0;
-    memcpy(buf, host, hlen);
-    buf[hlen] = '\0';
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_flags = AI_NUMERICHOST;    /* literals only, never DNS */
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    rc = getaddrinfo(buf, NULL, &hints, &res);
-    if (rc != 0 || res == NULL) return 0;
-    if (res->ai_family == AF_INET && res->ai_addrlen >= (socklen_t)sizeof(struct sockaddr_in)) {
-        memcpy(out, &((const struct sockaddr_in *)res->ai_addr)->sin_addr, 4);
-    } else if (res->ai_family == AF_INET6 && res->ai_addrlen >= (socklen_t)sizeof(struct sockaddr_in6)) {
-        memcpy(out, &((const struct sockaddr_in6 *)res->ai_addr)->sin6_addr, 16);
-    } else {
-        freeaddrinfo(res);
-        return 0;
-    }
-    rc = res->ai_family;
-    freeaddrinfo(res);
-    return rc;
-}
-
-/* Case-insensitive hostname match with a single leading-wildcard label. */
-static int tls12_hostname_matches(const char *pattern, size_t plen,
-                                  const char *host, size_t hlen)
-{
-    if (plen == hlen) {
-        size_t i; int eq = 1;
-        for (i = 0; i < plen; i++)
-            if (tolower((unsigned char)pattern[i]) != tolower((unsigned char)host[i])) { eq = 0; break; }
-        if (eq) return 1;
-    }
-    if (plen >= 2 && pattern[0] == '*' && pattern[1] == '.') {
-        const char *psuf = pattern + 1; size_t psuflen = plen - 1;
-        const char *dot = memchr(host, '.', hlen);
-        if (dot) {
-            size_t hsuflen = hlen - (size_t)(dot - host);
-            if (hsuflen == psuflen) {
-                size_t i; int eq = 1;
-                for (i = 0; i < psuflen; i++)
-                    if (tolower((unsigned char)psuf[i]) != tolower((unsigned char)dot[i])) { eq = 0; break; }
-                if (eq && (dot - host) >= 1) return 1;
-            }
-        }
-    }
-    return 0;
-}
-
-/* Scan a subjectAltName extension's raw DER for dNSName (tag 0x82) entries. */
-static int tls12_san_matches(const unsigned char *der, int derlen,
-                             const char *host, size_t hlen)
-{
-    int i = 0;
-    unsigned char ipbuf[16];
-    int ipfam = 0;
-    size_t iplen = 0;
-    ipfam = tls12_host_to_ip(host, hlen, ipbuf, sizeof(ipbuf));
-    if (ipfam == AF_INET) iplen = 4;
-    else if (ipfam == AF_INET6) iplen = 16;
-    while (i + 2 <= derlen) {
-        unsigned char tag = der[i];
-        int len, lenbytes = 0;
-        if (i + 1 >= derlen) break;
-        if ((der[i+1] & 0x80) == 0) { len = der[i+1]; lenbytes = 1; }
-        else {
-            int nb = der[i+1] & 0x7f, k;
-            if (nb < 1 || nb > 3 || i + 2 + nb > derlen) { i++; continue; }
-            len = 0; for (k = 0; k < nb; k++) len = (len << 8) | der[i+2+k];
-            lenbytes = 1 + nb;
-        }
-        if (tag == 0x87 && iplen > 0) {
-            /* iPAddress (GeneralName tag [7], primitive OCTET STRING) */
-            int off = i + 1 + lenbytes;
-            if ((size_t)len == iplen && off + len <= derlen &&
-                memcmp(der + off, ipbuf, iplen) == 0)
-                return 1;
-            i = i + 1 + lenbytes + (len > 0 ? len : 0);
-        } else if (tag == 0x82 && iplen == 0) {
-            int off = i + 1 + lenbytes;
-            if (off + len <= derlen && len > 0)
-                if (tls12_hostname_matches((const char *)(der + off), (size_t)len, host, hlen))
-                    return 1;
-            i = i + 1 + lenbytes + (len > 0 ? len : 0);
-        } else if (tag == 0x30 || tag == 0xa0) {
-            i = i + 1 + lenbytes;
-        } else {
-            i = i + 1 + lenbytes + (len > 0 ? len : 0);
-        }
-    }
-    return 0;
 }
 
 /*
@@ -712,11 +616,10 @@ int tls12TrustEvaluateOpenSSL(CFArrayRef certs, const char *hostname, size_t hos
         }
     }
 
-    /* Hostname (SAN dNSName) check STRICTLY on the handshake leaf (owned[0]).
-     * Per SecTrustCreateWithCertificates (and appleCdsa.c:1280-1295), index 0
-     * is always the peer leaf certificate whose key authenticated the TLS
-     * handshake. Checking any other cert in the bag would allow a MITM to
-     * present a public victim cert alongside an attacker leaf. */
+    /* Hostname/IP check (SAN dNSName / iPAddress) STRICTLY on the handshake
+     * leaf (owned[0]). Per SecTrustCreateWithCertificates (and
+     * appleCdsa.c:1280-1295), index 0 is always the peer leaf certificate
+     * whose key authenticated the TLS handshake. */
     if (result == 0 && hostname && hostlen > 0) {
         int hostOK = 0;
         int idx = pExtByNID(leafX, NID_subject_alt_name, -1);
@@ -728,7 +631,7 @@ int tls12TrustEvaluateOpenSSL(CFArrayRef certs, const char *hostname, size_t hos
                     const unsigned char *der = pStrData(os);
                     int derlen = pStrLen(os);
                     if (der && derlen > 0)
-                        hostOK = tls12_san_matches(der, derlen, hostname, hostlen);
+                        hostOK = tls12_san_der_matches_host(der, derlen, hostname, hostlen);
                 }
             }
         }

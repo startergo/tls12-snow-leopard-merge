@@ -47,11 +47,13 @@ build_arch() {
 
   cp "$archive" "$archive.pressl.$(date +%s)" && log "  backed up $SYMDIR/security_ssl"
 
+  local objdir="/tmp/ssl_patched_${ARCH}"
+  rm -rf "$objdir" && mkdir -p "$objdir"
   local objs=""
   for base in $OBJS_SRC; do
     local src="$LIB/$base.c"
     [ -f "$src" ] || { log "  source missing: $src"; return 1; }
-    local obj=/tmp/${base}_$ARCH.o
+    local obj="$objdir/${base}.o"
     log "  compiling $base.c ($ARCH)..."
     arch -$ARCH /usr/bin/gcc -arch $ARCH $CFLAGS $INCS $FRAMEWORKS -c "$src" -o "$obj" > "/tmp/ssl_${base}_$ARCH.log" 2>&1
     local rc=$?
@@ -64,6 +66,10 @@ build_arch() {
     objs="$objs $obj"
   done
 
+  # Delete any legacy arch-suffixed members before replacing canonical *.o
+  for base in $OBJS_SRC; do
+    arch -$ARCH /usr/bin/ar d "$archive" "${base}_${ARCH}.o" 2>/dev/null || true
+  done
   arch -$ARCH /usr/bin/ar r "$archive" $objs 2>>"$OUT"
   arch -$ARCH /usr/bin/ranlib "$archive" 2>/dev/null || true
   log "  merged: $OBJS_SRC into $SYMDIR/security_ssl"
