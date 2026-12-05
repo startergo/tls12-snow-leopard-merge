@@ -1,6 +1,8 @@
 /*
  * tests/san-match-check.c — Unit tests for tls12_san_der_matches_host()
- * in src/tls12_chainverify.c (shared across tls12_chainverify + tls12_trusteval).
+ * in src/tls12_chainverify.c (shared across tls12_chainverify + tls12_trusteval),
+ * and for tls12HostnameLen() which feeds both that matcher and the ClientHello
+ * SNI writer.
  *
  * Verifies:
  *   - Direct-child iPAddress (tag 0x87) matching for IPv4 and IPv6 literals
@@ -8,6 +10,8 @@
  *   - Anti-spoofing: nested 0x87 or 0x82 inside otherName (0xa0) MUST NOT match
  *   - Direct dNSName following an otherName (0xa0) entry still matches cleanly
  *   - Type isolation: IP literals never match dNSName; DNS names never match iPAddress
+ *   - Trailing root-label dot: "host." equals "host" (iTunes 11 passes
+ *     "s.mzstatic.com."), exactly one dot is stripped, wrong names still fail
  *   - Malformed / truncated / non-SEQUENCE DER fails closed
  *
  * Build & run on 10.6.8 (linking the compiled tls12_chainverify.o from a build):
@@ -20,8 +24,21 @@
 
 extern int tls12_san_der_matches_host(const unsigned char *der, int derlen,
                                       const char *host, size_t hlen);
+extern size_t tls12HostnameLen(const char *name, size_t len);
 
 static int fails = 0;
+
+static void check_len(const char *name, const char *in, size_t expected)
+{
+    size_t got = tls12HostnameLen(in, strlen(in));
+    if (got != expected) {
+        printf("FAIL %-45s (in=%s got=%lu expected=%lu)\n", name, in,
+               (unsigned long)got, (unsigned long)expected);
+        fails++;
+    } else {
+        printf("ok   %s\n", name);
+    }
+}
 
 static void check(const char *name, const unsigned char *der, int derlen,
                   const char *host, int expected)
@@ -90,7 +107,34 @@ int main(void)
     };
     check("IP literal vs dNSName rejected", ip_in_dns, sizeof(ip_in_dns), "1.1.1.1", 0);
 
-    /* 7. Malformed / truncated / non-SEQUENCE DER fails closed */
+    /* 7. Trailing root-label dot: iTunes 11's "s.mzstatic.com." reference
+     *    identity. One dot is stripped before matching; nothing else is. */
+    const unsigned char mz_dns[] = {
+        0x30, 0x10, 0x82, 0x0e,      /* SEQUENCE(16) { [2] "s.mzstatic.com" (14) } */
+        's','.','m','z','s','t','a','t','i','c','.','c','o','m'
+    };
+    check("trailing dot FQDN matches dNSName",   mz_dns, sizeof(mz_dns), "s.mzstatic.com.", 1);
+    check("trailing dot FQDN, uppercase host",   mz_dns, sizeof(mz_dns), "S.MZSTATIC.COM.", 1);
+    check("trailing dot FQDN vs other name",     mz_dns, sizeof(mz_dns), "images.apple.com.", 0);
+    check("trailing dot FQDN, name mismatch",    mz_dns, sizeof(mz_dns), "x.mzstatic.com.", 0);
+    check("two trailing dots fail closed",       mz_dns, sizeof(mz_dns), "s.mzstatic.com..", 0);
+    check("lone dot host fails closed",          mz_dns, sizeof(mz_dns), ".", 0);
+    check("trailing dot wildcard host match",    wild_dns, sizeof(wild_dns), "www.example.com.", 1);
+    check("trailing dot IPv4 vs iPAddress",      direct_v4, sizeof(direct_v4), "1.1.1.1.", 1);
+    check("trailing dot IPv4 vs wrong iPAddress", direct_v4, sizeof(direct_v4), "1.1.1.2.", 0);
+    check("trailing dot IPv4 vs dNSName",        ip_in_dns, sizeof(ip_in_dns), "1.1.1.1.", 0);
+
+    /* 8. tls12HostnameLen: feeds the ClientHello server_name length too */
+    check_len("len: plain host unchanged",        "s.mzstatic.com", 14);
+    check_len("len: one trailing dot stripped",   "s.mzstatic.com.", 14);
+    check_len("len: two dots -> one stripped",    "s.mzstatic.com..", 15);
+    check_len("len: IPv4 literal trailing dot",   "17.253.13.140.", 13);
+    check_len("len: lone dot stays 1",            ".", 1);
+    check_len("len: empty stays 0",               "", 0);
+    if (tls12HostnameLen(NULL, 5) != 0) { printf("FAIL %-45s\n", "len: NULL name -> 0"); fails++; }
+    else printf("ok   len: NULL name -> 0\n");
+
+    /* 9. Malformed / truncated / non-SEQUENCE DER fails closed */
     const unsigned char non_seq[] = { 0x87, 0x04, 1, 1, 1, 1 };
     const unsigned char trunc_seq[] = { 0x30, 0x20, 0x87, 0x04, 1, 1, 1, 1 };
     const unsigned char trunc_elem[] = { 0x30, 0x05, 0x87, 0x04, 1, 1, 1 };
