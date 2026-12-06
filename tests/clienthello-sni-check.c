@@ -15,8 +15,9 @@
  * (extension_data == 5 + HostName, server_name_list == 3 + HostName), the
  * extension block must end exactly where its own length says, and HostName
  * must equal the peer name minus a SOLE trailing dot. A peer name that is
- * not usable ("" / unset) must yield no server_name extension at all; a
- * malformed one ("name..") must be emitted untouched, never rewritten.
+ * not usable (set with length 0, or left unset) must yield no server_name
+ * extension at all; a malformed one ("name..") must be emitted untouched,
+ * never rewritten.
  *
  * Build & run on 10.6.8 against the framework under test:
  *   gcc -arch x86_64 -mmacosx-version-min=10.6 -std=gnu99 -O2 \
@@ -70,7 +71,8 @@ static int capture_client_hello(const char *name, size_t nameLen)
     }
     SSLSetIOFuncs(ctx, io_read, io_write);
     SSLSetConnection(ctx, (SSLConnectionRef)(intptr_t)1);
-    if (name != NULL && nameLen > 0)
+    /* name == NULL leaves the peer name unset; "" sets it with length 0 */
+    if (name != NULL)
         SSLSetPeerDomainName(ctx, name, nameLen);
 
     do {
@@ -79,6 +81,7 @@ static int capture_client_hello(const char *name, size_t nameLen)
     /* anything but a clean finish is expected: the write callback aborts */
     if (err == noErr) {
         printf("FAIL SSLHandshake completed without network (unexpected)\n");
+        fails++;
     }
     SSLDisposeContext(ctx);
 
@@ -91,7 +94,7 @@ static int capture_client_hello(const char *name, size_t nameLen)
 
 static unsigned int rd16(const unsigned char *p) { return (p[0] << 8) | p[1]; }
 
-/* Parse the captured record. On success returns 0 and fills *host/*hostLen
+/* Parse the captured record. On success returns 0 and fills *host and *hostLen
  * (NULL/0 when the ClientHello carries no server_name extension).
  * Returns -1 on any structural inconsistency (fails closed). */
 static int parse_client_hello_sni(const unsigned char **host, size_t *hostLen,
@@ -195,6 +198,7 @@ int main(void)
         { "double trailing dot left untouched",    "s.mzstatic.com..", 16, "s.mzstatic.com..", 16 },
         { "single-label FQDN stripped",            "localhost.",        10, "localhost",         9 },
         { "lone dot not a trailing-dot name",      ".",                  1, ".",                 1 },
+        { "empty peer name (len 0) -> no SNI",     "",                  0, NULL,               0 },
         { "no peer name -> no SNI",                NULL,                 0, NULL,               0 },
     };
     size_t i, n = sizeof(cases) / sizeof(cases[0]);
