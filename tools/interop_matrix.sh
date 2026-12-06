@@ -42,6 +42,13 @@ if [ -z "$LAN_IP" ]; then
 fi
 [ -n "$LAN_IP" ] || { echo "FATAL: cannot determine local LAN IP" >&2; exit 1; }
 
+# ARCH is interpolated into an ssh command line on the client host: accept the
+# two architectures this harness supports and nothing else.
+case "$ARCH" in
+  x86_64|i386) ;;
+  *) echo "FATAL: --arch must be x86_64 or i386 (got '$ARCH')" >&2; exit 2 ;;
+esac
+
 WORK=$(mktemp -d -t interop_tls)
 SERVER_PID=""
 cleanup() {
@@ -156,7 +163,7 @@ run_case E4a "TLS 1.2 RSA-KX AES-128-GCM + EMS" "$WORK/rsa.crt" "$WORK/rsa.key" 
 # struct head; the former hard-coded x86_64 offsets (32/40) left rsa->n NULL on
 # i386 and RSA_public_encrypt crashed in BN_num_bits (SIGBUS at 0x4). Only runs
 # with --arch i386; see tests/rsa-kx-offset-check.c for the offset check itself.
-run_case E4i "TLS 1.2 RSA-KX AES-128-SHA as i386 (rsa_st n/e offsets)" "$WORK/rsa.crt" "$WORK/rsa.key" \
+run_case E4i "TLS 1.2 RSA-KX AES-128-CBC-SHA256 as i386 (rsa_st n/e offsets)" "$WORK/rsa.crt" "$WORK/rsa.key" \
   "-tls1_2 -cipher AES128-SHA256 -www" "--method GET" \
   "d['status']=='ok' and d['cipher']=='0x003C' and d['arch']=='i386'"
 

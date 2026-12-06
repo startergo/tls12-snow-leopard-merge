@@ -1066,7 +1066,7 @@ SSLEncodeRSAKeyExchange(SSLRecord *keyExchange, SSLContext *ctx)
 		 * wrote the BIGNUMs over q/dmq1, left rsa->n NULL, and
 		 * RSA_public_encrypt crashed in BN_num_bits (SIGBUS at 0x4) on the
 		 * first server that insisted on RSA key exchange
-		 * (TLS_RSA_WITH_AES_128_CBC_SHA; tls_probe_i386 vs xinhuanet.com).
+		 * (TLS_RSA_WITH_AES_128_CBC_SHA256, 0x003C; tls_probe_i386 vs xinhuanet.com).
 		 * ECDHE_RSA never reaches this block, which is why only an
 		 * RSA-KX server exposed it. Mirror the 0.9.8 field order:
 		 *   int pad; long version; const RSA_METHOD *meth; ENGINE *engine;
