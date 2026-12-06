@@ -11,7 +11,8 @@
  *   - Direct dNSName following an otherName (0xa0) entry still matches cleanly
  *   - Type isolation: IP literals never match dNSName; DNS names never match iPAddress
  *   - Trailing root-label dot: "host." equals "host" (iTunes 11 passes
- *     "s.mzstatic.com."), exactly one dot is stripped, wrong names still fail
+ *     "s.mzstatic.com."); only a SOLE trailing dot is stripped -- "host.."
+ *     is malformed and left untouched, wrong names still fail
  *   - Malformed / truncated / non-SEQUENCE DER fails closed
  *
  * Build & run on 10.6.8 (linking the compiled tls12_chainverify.o from a build):
@@ -108,7 +109,8 @@ int main(void)
     check("IP literal vs dNSName rejected", ip_in_dns, sizeof(ip_in_dns), "1.1.1.1", 0);
 
     /* 7. Trailing root-label dot: iTunes 11's "s.mzstatic.com." reference
-     *    identity. One dot is stripped before matching; nothing else is. */
+     *    identity. A sole trailing dot is stripped before matching; a
+     *    double dot (empty label) is malformed and never matches. */
     const unsigned char mz_dns[] = {
         0x30, 0x10, 0x82, 0x0e,      /* SEQUENCE(16) { [2] "s.mzstatic.com" (14) } */
         's','.','m','z','s','t','a','t','i','c','.','c','o','m'
@@ -118,6 +120,8 @@ int main(void)
     check("trailing dot FQDN vs other name",     mz_dns, sizeof(mz_dns), "images.apple.com.", 0);
     check("trailing dot FQDN, name mismatch",    mz_dns, sizeof(mz_dns), "x.mzstatic.com.", 0);
     check("two trailing dots fail closed",       mz_dns, sizeof(mz_dns), "s.mzstatic.com..", 0);
+    check("double-dotted IP vs iPAddress",       direct_v4, sizeof(direct_v4), "1.1.1.1..", 0);
+    check("double-dotted IP vs dNSName",         ip_in_dns, sizeof(ip_in_dns), "1.1.1.1..", 0);
     check("lone dot host fails closed",          mz_dns, sizeof(mz_dns), ".", 0);
     check("trailing dot wildcard host match",    wild_dns, sizeof(wild_dns), "www.example.com.", 1);
     check("trailing dot IPv4 vs iPAddress",      direct_v4, sizeof(direct_v4), "1.1.1.1.", 1);
@@ -126,9 +130,13 @@ int main(void)
 
     /* 8. tls12HostnameLen: feeds the ClientHello server_name length too */
     check_len("len: plain host unchanged",        "s.mzstatic.com", 14);
-    check_len("len: one trailing dot stripped",   "s.mzstatic.com.", 14);
-    check_len("len: two dots -> one stripped",    "s.mzstatic.com..", 15);
+    check_len("len: sole trailing dot stripped",  "s.mzstatic.com.", 14);
+    check_len("len: double trailing dot untouched", "s.mzstatic.com..", 16);
+    check_len("len: interior dots irrelevant",    ".s.mzstatic.com.", 15);
+    check_len("len: two dots only untouched",     "..", 2);
+    check_len("len: single label dot stripped",   "a.", 1);
     check_len("len: IPv4 literal trailing dot",   "17.253.13.140.", 13);
+    check_len("len: IPv4 double dot untouched",   "17.253.13.140..", 15);
     check_len("len: lone dot stays 1",            ".", 1);
     check_len("len: empty stays 0",               "", 0);
     if (tls12HostnameLen(NULL, 5) != 0) { printf("FAIL %-45s\n", "len: NULL name -> 0"); fails++; }

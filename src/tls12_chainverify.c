@@ -323,8 +323,10 @@ static int read_der_tlv(const unsigned char *der, int end, int pos,
  *   - SAN dNSName / iPAddress entries never carry the root dot, so the
  *     hostname check below would reject even the right certificate.
  * Browsers strip the dot for both SNI and certificate matching; this is the
- * same normalization. Exactly ONE dot is removed: "a.b.." stays distinct and
- * fails closed. Returns 0 for an unusable (empty) name.
+ * same normalization. Only a SOLE trailing dot is removed: a name ending in
+ * ".." has an empty label and is malformed, so it is left untouched (and
+ * fails closed everywhere) rather than silently rewritten into a different
+ * name. Returns 0 for an unusable (empty) name.
  *
  * Shared with sslHandshakeHello.c (ClientHello SNI) and appleCdsa.c (SSL
  * policy ServerName) across the libsecurity_ssl archive link -- same linkage
@@ -333,7 +335,7 @@ static int read_der_tlv(const unsigned char *der, int end, int pos,
 size_t tls12HostnameLen(const char *name, size_t len)
 {
     if (!name || len == 0) return 0;
-    if (len > 1 && name[len - 1] == '.') len--;
+    if (len > 1 && name[len - 1] == '.' && name[len - 2] != '.') len--;
     return len;
 }
 
