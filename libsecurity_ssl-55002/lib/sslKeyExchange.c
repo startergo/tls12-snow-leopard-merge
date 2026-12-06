@@ -38,6 +38,7 @@
 #include "sslBER.h"
 
 #include <assert.h>
+#include <stddef.h>      /* offsetof: rsa_st n/e offsets in the libcrypto RSA-KX fallback */
 
 /* cubic PR #5 P1: route our libcrypto usage through tls12_chainverify.c's
  * process-wide once-init, which installs OpenSSL 0.9.8's required locking
@@ -1056,17 +1057,31 @@ SSLEncodeRSAKeyExchange(SSLRecord *keyExchange, SSLContext *ctx)
 		typedef void   (*RSA_free_fn)(void *rsa);
 		typedef int    (*RSA_public_encrypt_fn)(int flen, const unsigned char *from,
 									unsigned char *to, void *rsa, int padding);
-		/* RSA struct offset for n and e on OpenSSL 0.9.8 (Snow Leopard):
-		 * struct rsa_st { ... BIGNUM *n; BIGNUM *e; ... } — set via direct field assign.
-		 * Instead use RSA_new + set n,e via BN_bin2bn + RSA struct layout.
-		 * Simpler: use the 3-arg form by setting members at known offsets.
+		/* RSA struct offsets for n and e in OpenSSL 0.9.8's rsa_st, taken
+		 * from a mirror of its head instead of hard-coded constants.
 		 *
-		 * OpenSSL 0.9.8 RSA struct (rsa_st) on x86_64:
-		 *   pad(4), version(8), meth(ptr), engine(ptr), n(ptr), e(ptr), ...
-		 * Offsets: n=32, e=40 bytes from struct start.
+		 * The previous values (32/40) were x86_64-only: there `long
+		 * version` is 8 bytes and pointers 8, so n/e follow at 32/40. On
+		 * i386 both are 4 bytes and n/e sit at 16/20, so the x86_64 offsets
+		 * wrote the BIGNUMs over q/dmq1, left rsa->n NULL, and
+		 * RSA_public_encrypt crashed in BN_num_bits (SIGBUS at 0x4) on the
+		 * first server that insisted on RSA key exchange
+		 * (TLS_RSA_WITH_AES_128_CBC_SHA; tls_probe_i386 vs xinhuanet.com).
+		 * ECDHE_RSA never reaches this block, which is why only an
+		 * RSA-KX server exposed it. Mirror the 0.9.8 field order:
+		 *   int pad; long version; const RSA_METHOD *meth; ENGINE *engine;
+		 *   BIGNUM *n; BIGNUM *e;
 		 */
-		#define RSA_OFFSET_N  32
-		#define RSA_OFFSET_E  40
+		struct tls12_rsa_st_098 {
+			int         pad;
+			long        version;
+			const void *meth;
+			void       *engine;
+			void       *n;
+			void       *e;
+		};
+		#define RSA_OFFSET_N  offsetof(struct tls12_rsa_st_098, n)
+		#define RSA_OFFSET_E  offsetof(struct tls12_rsa_st_098, e)
 		#define RSA_PKCS1_PADDING 1
 
 		void *libcrypto = tls12_libcrypto_handle();
@@ -1077,31 +1092,34 @@ SSLEncodeRSAKeyExchange(SSLRecord *keyExchange, SSLContext *ctx)
 			RSA_free_fn           pRSA_free           = (RSA_free_fn)dlsym(libcrypto, "RSA_free");
 			RSA_public_encrypt_fn pRSA_public_encrypt = (RSA_public_encrypt_fn)dlsym(libcrypto, "RSA_public_encrypt");
 			if (pBN_bin2bn && pBN_free && pRSA_new && pRSA_free && pRSA_public_encrypt) {
-				/* Extract modulus and exponent from our PKCS1 key */
+				/* Extract modulus and exponent from our PKCS1 key. A missing or
+				 * empty key must fail the handshake here (errSSLCrypto), never
+				 * reach RSA_public_encrypt: that dereferences rsa->n. */
 				SSLBuffer modulus = {0, NULL}, exponent = {0, NULL};
 				OSStatus bitsErr = sslGetPubKeyBits(ctx, ctx->peerPubKey,
 					ctx->peerPubKeyCsp, &modulus, &exponent);
-				if (bitsErr == noErr && modulus.data && exponent.data) {
+				if (bitsErr == noErr && modulus.data && exponent.data &&
+					modulus.length > 0 && exponent.length > 0) {
 					void *rsa = pRSA_new();
 					if (rsa) {
-						/* Set n and e in the RSA struct at known 0.9.8 offsets */
+						/* Set n and e in the RSA struct at the 0.9.8 offsets */
 						void *bn_n = pBN_bin2bn(modulus.data, (int)modulus.length, NULL);
 						void *bn_e = pBN_bin2bn(exponent.data, (int)exponent.length, NULL);
-						*(void **)((char*)rsa + RSA_OFFSET_N) = bn_n;
-						*(void **)((char*)rsa + RSA_OFFSET_E) = bn_e;
-						int rc = pRSA_public_encrypt(
-							(int)SSL_RSA_PREMASTER_SECRET_SIZE,
-							(const unsigned char *)ctx->preMasterSecret.data,
-							(unsigned char *)dst,
-							rsa, RSA_PKCS1_PADDING);
-						if (rc == (int)peerKeyModulusLen) {
-						err = noErr;
+						if (bn_n && bn_e) {
+							*(void **)((char*)rsa + RSA_OFFSET_N) = bn_n;
+							*(void **)((char*)rsa + RSA_OFFSET_E) = bn_e;
+							int rc = pRSA_public_encrypt(
+								(int)SSL_RSA_PREMASTER_SECRET_SIZE,
+								(const unsigned char *)ctx->preMasterSecret.data,
+								(unsigned char *)dst,
+								rsa, RSA_PKCS1_PADDING);
+							err = (rc == (int)peerKeyModulusLen) ? noErr : errSSLCrypto;
+							/* Zero out n and e before free to prevent double-free on rsa_st */
+							*(void **)((char*)rsa + RSA_OFFSET_N) = NULL;
+							*(void **)((char*)rsa + RSA_OFFSET_E) = NULL;
 						} else {
 							err = errSSLCrypto;
 						}
-						/* Zero out n and e before free to prevent double-free on rsa_st */
-						*(void **)((char*)rsa + RSA_OFFSET_N) = NULL;
-						*(void **)((char*)rsa + RSA_OFFSET_E) = NULL;
 						if (bn_n) pBN_free(bn_n);
 						if (bn_e) pBN_free(bn_e);
 						pRSA_free(rsa);
