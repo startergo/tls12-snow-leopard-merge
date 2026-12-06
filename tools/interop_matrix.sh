@@ -4,6 +4,11 @@
 #
 # Usage:
 #   bash tools/interop_matrix.sh [--dyld-fw /tmp/testfw] [--only E9] [--ssh-host slmacpro]
+#                               [--arch x86_64|i386] [--openssl /path/to/openssl]
+#
+# --arch i386 runs the client probe as 32-bit. The RSA key-exchange cases matter
+# there: the libcrypto fallback in SSLEncodeRSAKeyExchange stores n/e at
+# per-architecture rsa_st offsets, and E4i only runs with --arch i386.
 #
 # Server runs on this Mac's LAN IP (detected via ipconfig / route); client runs
 # on slmacpro via SSH against <LAN_IP>:<PORT> with --no-trust.
@@ -16,6 +21,7 @@ SSH_HOST="slmacpro"
 DYLD_FW=""
 ONLY=""
 PORT=18443
+ARCH="x86_64"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -24,6 +30,7 @@ while [ $# -gt 0 ]; do
     --ssh-host) SSH_HOST="$2"; shift 2 ;;
     --port)     PORT="$2"; shift 2 ;;
     --openssl)  OPENSSL="$2"; shift 2 ;;
+    --arch)     ARCH="$2"; shift 2 ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -35,6 +42,13 @@ if [ -z "$LAN_IP" ]; then
 fi
 [ -n "$LAN_IP" ] || { echo "FATAL: cannot determine local LAN IP" >&2; exit 1; }
 
+# ARCH is interpolated into an ssh command line on the client host: accept the
+# two architectures this harness supports and nothing else.
+case "$ARCH" in
+  x86_64|i386) ;;
+  *) echo "FATAL: --arch must be x86_64 or i386 (got '$ARCH')" >&2; exit 2 ;;
+esac
+
 WORK=$(mktemp -d -t interop_tls)
 SERVER_PID=""
 cleanup() {
@@ -43,7 +57,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "=== Interop matrix: server=$LAN_IP:$PORT ($("$OPENSSL" version)) client=$SSH_HOST dyld='$DYLD_FW' ==="
+echo "=== Interop matrix: server=$LAN_IP:$PORT ($("$OPENSSL" version)) client=$SSH_HOST arch=$ARCH dyld='$DYLD_FW' ==="
 
 # Generate self-signed RSA and ECDSA test certificates
 "$OPENSSL" req -x509 -newkey rsa:2048 -nodes -days 2 \
@@ -60,7 +74,7 @@ dd if=/dev/zero bs=1024 count=256 2>/dev/null | tr '\0' 'A' > "$WORK/big"
 ssh -o ConnectTimeout=10 "$SSH_HOST" "mkdir -p ~/tls-probe"
 scp -q "$TOOLS_DIR/tls_probe.c" "$SSH_HOST:~/tls-probe/"
 ssh -o ConnectTimeout=10 "$SSH_HOST" \
-  "cd ~/tls-probe && /Developer/usr/bin/llvm-gcc-4.2 -arch x86_64 -mmacosx-version-min=10.6 -std=gnu99 -O2 -Wall -o tls_probe tls_probe.c -framework Security -framework CoreFoundation"
+  "cd ~/tls-probe && /Developer/usr/bin/llvm-gcc-4.2 -arch $ARCH -mmacosx-version-min=10.6 -std=gnu99 -O2 -Wall -o tls_probe tls_probe.c -framework Security -framework CoreFoundation"
 
 PASS=0
 FAIL=0
@@ -75,6 +89,10 @@ run_case() {
   local py_check="$7"
 
   if [ -n "$ONLY" ] && [ "$ONLY" != "$id" ]; then
+    return 0
+  fi
+  if [ "$id" = "E4i" ] && [ "$ARCH" != "i386" ]; then
+    echo "  SKIP E4i — needs --arch i386"
     return 0
   fi
 
@@ -139,6 +157,15 @@ run_case E3 "TLS 1.2 + EMS SHA-384 (0xC030)" "$WORK/rsa.crt" "$WORK/rsa.key" \
 run_case E4a "TLS 1.2 RSA-KX AES-128-GCM + EMS" "$WORK/rsa.crt" "$WORK/rsa.key" \
   "-tls1_2 -cipher AES128-GCM-SHA256 -www" "--method GET" \
   "d['status']=='ok' and d['cipher']=='0x009C' and d['ems']==1"
+
+# E4i: RSA key exchange as a 32-bit client. SSLEncodeRSAKeyExchange's libcrypto
+# fallback writes n/e into rsa_st at offsets derived from a mirror of the 0.9.8
+# struct head; the former hard-coded x86_64 offsets (32/40) left rsa->n NULL on
+# i386 and RSA_public_encrypt crashed in BN_num_bits (SIGBUS at 0x4). Only runs
+# with --arch i386; see tests/rsa-kx-offset-check.c for the offset check itself.
+run_case E4i "TLS 1.2 RSA-KX AES-128-CBC-SHA256 as i386 (rsa_st n/e offsets)" "$WORK/rsa.crt" "$WORK/rsa.key" \
+  "-tls1_2 -cipher AES128-SHA256 -www" "--method GET" \
+  "d['status']=='ok' and d['cipher']=='0x003C' and d['arch']=='i386'"
 
 # E4b: ECDHE-RSA-AES128-SHA256 (CBC) + EMS
 run_case E4b "TLS 1.2 CBC-SHA256 + EMS" "$WORK/rsa.crt" "$WORK/rsa.key" \

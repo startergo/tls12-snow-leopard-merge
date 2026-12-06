@@ -16,6 +16,8 @@
  *     10.6.8 TLS 1.2 backport.
  *   - Dynamically queries SSLInternalGetNegotiatedExtensions via dlsym() so
  *     the same binary runs on pre-patch (ems=-1 ri=-1) and post-patch builds.
+ *   - Reports the client architecture (x86_64 / i386) in its output, so a
+ *     run can be pinned to one (tools/interop_matrix.sh --arch).
  *
  * Build on 10.6.8:
  *   /Developer/usr/bin/llvm-gcc-4.2 -arch x86_64 -mmacosx-version-min=10.6 \
@@ -63,6 +65,7 @@ typedef OSStatus (*SSLSetProtocolVersionMax_fn)(
 static SSLInternalGetNegotiatedExtensions_fn pGetNegExt = NULL;
 static SSLGetResumableSessionInfo_fn         pGetResumable = NULL;
 static SSLSetProtocolVersionMax_fn           pSetProtoMax = NULL;
+static const char                           *g_arch = "unknown";
 
 typedef struct {
     int         jobs;
@@ -641,11 +644,13 @@ static void format_result(const ProbeResult *r, int json_out, char *buf, size_t 
             "{\"host\":\"%s\",\"status\":\"%s\",\"osstatus\":%d,\"errname\":\"%s\","
             "\"protocol\":\"%s\",\"cipher\":\"0x%04X\",\"ems\":%d,\"ri\":%d,"
             "\"ms\":%ld,\"resumed\":%d,\"http_status\":%d,\"http_bytes\":%lu,"
-            "\"trust_result\":\"%s\",\"trust_err\":%d,\"ip\":\"%s\",\"errno\":%d}\n",
+            "\"trust_result\":\"%s\",\"trust_err\":%d,\"ip\":\"%s\",\"errno\":%d,"
+            "\"arch\":\"%s\"}\n",
             host_esc, r->status, (int)r->osstatus, ssl_errname(r->osstatus),
             proto_name(r->protocol), (unsigned)r->cipher, r->ems, r->ri,
             r->ms, r->resumed, r->http_status, (unsigned long)r->http_bytes,
-            trust_name(r->trust_result), (int)r->trust_err, ip_esc, r->sys_errno);
+            trust_name(r->trust_result), (int)r->trust_err, ip_esc, r->sys_errno,
+            g_arch);
     } else {
         snprintf(buf, sz,
             "%s\t%s\t%d\t%s\t%s\t0x%04X\t%d\t%d\t%ld\t%d\t%d\t%lu\t%s\t%d\t%s\t%d\n",
@@ -829,17 +834,17 @@ int main(int argc, char **argv)
     if (!hosts) return 2;
 
 #if defined(__x86_64__)
-    const char *arch = "x86_64";
+    g_arch = "x86_64";
 #elif defined(__i386__)
-    const char *arch = "i386";
+    g_arch = "i386";
 #elif defined(__aarch64__)
-    const char *arch = "arm64";
+    g_arch = "arm64";
 #else
-    const char *arch = "unknown";
+    g_arch = "unknown";
 #endif
 
     if (!cfg.json_out) {
-        printf("# tls_probe 1.0 arch=%s ems_api=%d\n", arch, pGetNegExt ? 1 : 0);
+        printf("# tls_probe 1.0 arch=%s ems_api=%d\n", g_arch, pGetNegExt ? 1 : 0);
         printf("host\tstatus\tosstatus\terrname\tprotocol\tcipher\tems\tri\tms\tresumed\thttp_status\thttp_bytes\ttrust_result\ttrust_err\tip\terrno\n");
         fflush(stdout);
     }

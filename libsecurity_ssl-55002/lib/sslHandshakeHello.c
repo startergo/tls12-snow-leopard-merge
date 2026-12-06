@@ -37,6 +37,12 @@
 #include "sslDigests.h"
 #include "cipherSpecs.h"
 
+/* TLS 1.2 backport: peer-name normalization shared with the SAN matcher
+ * (tls12_chainverify.c) -- strips one trailing root-label dot, so the SNI
+ * server_name we send is a bare DNS hostname (iTunes 11 passes
+ * "s.mzstatic.com." as the peer domain name). */
+extern size_t tls12HostnameLen(const char *name, size_t len);
+
 #include <string.h>
 
 /* IE treats null session id as valid; two consecutive sessions with NULL ID
@@ -319,6 +325,7 @@ SSLEncodeClientHello(SSLRecord *clientHello, SSLContext *ctx)
     UInt16          sessionIDLen;
 	UInt32			sessionTicketLen = 0;
 	UInt32			serverNameLen = 0;
+	UInt32			sniNameLen = 0;
 	UInt32			pointFormatLen = 0;
 	UInt32			suppCurveLen = 0;
 	UInt32			sigAlgsLen = 0;
@@ -349,15 +356,20 @@ SSLEncodeClientHello(SSLRecord *clientHello, SSLContext *ctx)
 	}
 
 	/* D-FINDING-1: extension gate uses >= TLS_Version_1_0; auto-activates for 1.1/1.2 */
+	/* TLS 1.2 backport: send server_name WITHOUT a trailing root-label dot.
+	 * iTunes 11 passes "s.mzstatic.com." as the peer domain name; Apple's edge
+	 * does not recognise the dotted form and serves its default certificate.
+	 * Same normalization the SAN matcher applies (tls12_chainverify.c). */
+	sniNameLen = (UInt32)tls12HostnameLen(ctx->peerDomainName, ctx->peerDomainNameLen);
 	if((clientHello->protocolVersion >= TLS_Version_1_0) &&
 	   (ctx->peerDomainName != NULL) &&
-	   (ctx->peerDomainNameLen != 0)) {
+	   (sniNameLen != 0)) {
 		serverNameLen = 2 +	/* extension type */
 						2 + /* 2-byte vector length, extension_data */
 						2 + /* length of server_name_list */
 						1 +	/* length of name_type */
 						2 + /* length of HostName */
-						ctx->peerDomainNameLen;
+						sniNameLen;
 		totalExtenLen += serverNameLen;
 	}
 	/* TLS 1.2 backport: guard against an uninitialized/garbage sessionTicket.
@@ -493,12 +505,12 @@ SSLEncodeClientHello(SSLRecord *clientHello, SSLContext *ctx)
 	if(serverNameLen) {
 		sslEapDebug("Specifying ServerNameIndication");
 		p = SSLEncodeInt(p, SSL_HE_ServerName, 2);
-		p = SSLEncodeInt(p, ctx->peerDomainNameLen + 5, 2);
-		p = SSLEncodeInt(p, ctx->peerDomainNameLen + 3, 2);
+		p = SSLEncodeInt(p, sniNameLen + 5, 2);
+		p = SSLEncodeInt(p, sniNameLen + 3, 2);
 		p = SSLEncodeInt(p, SSL_NT_HostName, 1);
-		p = SSLEncodeInt(p, ctx->peerDomainNameLen, 2);
-		memcpy(p, ctx->peerDomainName, ctx->peerDomainNameLen);
-		p += ctx->peerDomainNameLen;
+		p = SSLEncodeInt(p, sniNameLen, 2);
+		memcpy(p, ctx->peerDomainName, sniNameLen);
+		p += sniNameLen;
 	}
 	if(suppCurveLen) {
 		UInt32 len = 2 * ctx->ecdhNumCurves;

@@ -57,6 +57,9 @@
  * the Snow Leopard CSSM TP cannot parse. */
 extern OSStatus sslVerifyCertChainOpenSSL(SSLContext *ctx,
                                           const SSLCertificate *certChain);
+/* Same file: reference-identity length with one trailing root dot removed
+ * ("s.mzstatic.com." -> 14), shared with the ClientHello SNI writer. */
+extern size_t tls12HostnameLen(const char *name, size_t len);
 
 /* X.509 includes, from cssmapi */
 #include <Security/x509defs.h>         /* x.509 function and type defs */
@@ -1313,7 +1316,12 @@ static void sslReleaseArray(
 	}
 	sslOpts.Version = CSSM_APPLE_TP_SSL_OPTS_VERSION;
 	if(arePeerCerts) {
-		sslOpts.ServerNameLen = ctx->peerDomainNameLen;
+		/* TLS 1.2 backport: reference identity without one trailing root dot
+		 * ("s.mzstatic.com." from iTunes 11 -> "s.mzstatic.com"), the same
+		 * normalization used for SNI and for SAN matching. The policy value is
+		 * length-delimited, so shortening ServerNameLen is sufficient. */
+		sslOpts.ServerNameLen = (UInt32)tls12HostnameLen(ctx->peerDomainName,
+														 ctx->peerDomainNameLen);
 		sslOpts.ServerName = ctx->peerDomainName;
 	}
 	else {

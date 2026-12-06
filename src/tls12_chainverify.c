@@ -310,6 +310,36 @@ static int read_der_tlv(const unsigned char *der, int end, int pos,
 }
 
 /*
+ * tls12HostnameLen -- length of a reference identity after removing ONE
+ * trailing root-label dot ("s.mzstatic.com." -> "s.mzstatic.com", 15 -> 14).
+ *
+ * WHY: iTunes 11 connects to its static-content host as the absolute FQDN,
+ * i.e. CFNetwork calls SSLSetPeerDomainName(ctx, "s.mzstatic.com.", 15). The
+ * root dot is presentation, not part of the DNS name, and every consumer of
+ * peerDomainName has to agree on that:
+ *   - RFC 6066 server_name carries a DNS hostname. Apple's edge (like most
+ *     servers) does not recognise "name." and answers with its default
+ *     certificate (images.apple.com) -- exactly as if no SNI had been sent.
+ *   - SAN dNSName / iPAddress entries never carry the root dot, so the
+ *     hostname check below would reject even the right certificate.
+ * Browsers strip the dot for both SNI and certificate matching; this is the
+ * same normalization. Only a SOLE trailing dot is removed: a name ending in
+ * ".." has an empty label and is malformed, so it is left untouched (and
+ * fails closed everywhere) rather than silently rewritten into a different
+ * name. Returns 0 for an unusable (empty) name.
+ *
+ * Shared with sslHandshakeHello.c (ClientHello SNI) and appleCdsa.c (SSL
+ * policy ServerName) across the libsecurity_ssl archive link -- same linkage
+ * pattern as tls12_libcrypto_handle. Not exported from the framework.
+ */
+size_t tls12HostnameLen(const char *name, size_t len)
+{
+    if (!name || len == 0) return 0;
+    if (len > 1 && name[len - 1] == '.' && name[len - 2] != '.') len--;
+    return len;
+}
+
+/*
  * Match a subjectAltName extension's raw DER (GeneralNames ::= SEQUENCE OF
  * GeneralName) against `host`:
  *   - IPv4/IPv6 literals match direct-child iPAddress entries (tag 0x87,
@@ -332,6 +362,12 @@ int tls12_san_der_matches_host(const unsigned char *der, int derlen,
     size_t iplen = 0;
 
     if (!der || derlen < 2 || !host || hlen == 0) return 0;
+
+    /* Reference identity: drop one trailing root dot (see tls12HostnameLen).
+     * Done before the IP-literal test so "1.1.1.1." is matched as the IPv4
+     * address it denotes, against iPAddress SANs only. */
+    hlen = tls12HostnameLen(host, hlen);
+    if (hlen == 0) return 0;
 
     /* Unwrap the single outer GeneralNames SEQUENCE (tag 0x30). */
     if (read_der_tlv(der, derlen, 0, &seq_tag, &pos, &seq_len) != 0 ||
