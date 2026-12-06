@@ -32,18 +32,23 @@ Rename them if you like, but rename them everywhere.
 
 ## Build
 
-Run each block from an empty working directory, and as one unit: the steps
-are chained with `&&` so a failed preparation stops before anything is built
-from stale contents.
+Work from an empty directory. Every block below runs with `set -e`, one
+command per line, so a failed download, mount or copy stops the block right
+there with a non-zero status instead of letting the next command run against
+stale files or mount contents. If a block stops, the floppy may still be
+mounted — `hdiutil detach` it (`hdiutil info` lists it) before fixing the
+cause and running the block again.
 
 ### 1. Prepare the floppy image
 
 ```sh
+set -e
 curl -LO https://download.freedos.org/1.4/FD14-FloppyEdition.zip
 unzip FD14-FloppyEdition.zip 144m/x86BOOT.img && mv 144m/x86BOOT.img fdboot.img
 
 mkdir -p /tmp/fdmnt                      # create the mountpoint explicitly
 hdiutil attach fdboot.img -mountpoint /tmp/fdmnt
+set +e
 ```
 
 Note the `diskN` the attach prints — the detach below needs it.
@@ -51,8 +56,10 @@ Note the `diskN` the attach prints — the detach below needs it.
 Strip the installer so boot lands on a plain `A:\>` prompt:
 
 ```sh
+set -e
 rm /tmp/fdmnt/SETUP.BAT                        # fdauto.bat guards with `if exist`
 rm /tmp/fdmnt/freedos/bin/welcome.bat          # otherwise runs at :Done
+set +e
 ```
 
 Drop the payload in (worked example: ASM1062 flasher from Ableconn
@@ -60,9 +67,11 @@ Drop the payload in (worked example: ASM1062 flasher from Ableconn
 has about 790 KB free, which is the payload's budget):
 
 ```sh
+set -e
 cp 0076_01.ROM AHCI.BAT spiupd.exe dos4gw.exe /tmp/fdmnt/
 printf 'RUN: AHCI.BAT — expect PASS\r\n' > /tmp/fdmnt/FLASH.TXT   # DOS wants CRLF
 hdiutil detach diskN            # the disk number from the attach output
+set +e
 ```
 
 ### 2. Build the El Torito ISO
@@ -71,8 +80,12 @@ The staging directory is recreated on every run, so a rebuild always picks up
 the current `fdboot.img`:
 
 ```sh
-rm -rf cdtree && mkdir cdtree && cp fdboot.img cdtree/ \
-  && hdiutil makehybrid -iso -o ASM1062-Flash-CD.iso -eltorito-boot fdboot.img cdtree
+set -e
+rm -rf cdtree
+mkdir cdtree
+cp fdboot.img cdtree/
+hdiutil makehybrid -iso -o ASM1062-Flash-CD.iso -eltorito-boot fdboot.img cdtree
+set +e
 ```
 
 ### 3. Patch the boot catalog — DO NOT SKIP
@@ -86,6 +99,7 @@ the catalog's sector is read
 from the Boot Record descriptor (sector 17, bytes 71–74), never assumed:
 
 ```sh
+set -e
 python3 - <<'EOF'
 import struct
 f = open('ASM1062-Flash-CD.iso', 'r+b')
@@ -115,6 +129,7 @@ f.write(bytes([0x88, 0x02, 0, 0, 0, 0, 1, 0]) + struct.pack('<I', img_lba) + b'\
 f.close()
 print("boot catalog patched at sector %d (FDBOOT.IMG at %d)" % (cat_lba, img_lba))
 EOF
+set +e
 ```
 
 (On this host's `makehybrid` the catalog lands at sector 19; the script does
@@ -126,8 +141,10 @@ Read the catalog sector from the same Boot Record field, so the check cannot
 pass just because it looks at a stale hard-coded sector:
 
 ```sh
+set -e
 CAT=$(python3 -c "import struct; f=open('ASM1062-Flash-CD.iso','rb'); f.seek(17*2048); print(struct.unpack('<I', f.read(2048)[71:75])[0])")
 dd if=ASM1062-Flash-CD.iso bs=2048 skip="$CAT" count=1 | hexdump -C | head -4
+set +e
 ```
 
 Expect: validation entry `01 … 55 aa` ending at offset 0x1F, then at **0x20**:
@@ -160,10 +177,12 @@ touched by any of this.
 - **If the flasher aborts before writing** (e.g. it does not recognise the
   SPI chip) nothing has changed — power off and reconsider.
 - **If the write fails or power is lost mid-write**, the option ROM is garbage.
-  The card is not permanently bricked: its firmware lives in a reprogrammable
-  SPI chip. Either boot the CD again and re-run the flasher (it drives the
-  chip through the controller's PCI registers, not through the option ROM —
-  untested here, the 2026-11-24 flash completed on the first run), or, if the
+  That should not be the end of the card — its firmware is an ordinary SPI
+  flash chip, which can in principle be rewritten — but **neither recovery
+  route has been verified**: the 2026-11-24 flash completed on the first run,
+  so nothing below was ever exercised. The two candidates: boot the CD again
+  and re-run the flasher (it is believed to drive the chip through the
+  controller's PCI registers rather than through the option ROM), or, if the
   Mac will not boot with the card fitted, rewrite the chip with the external
   programmer from the previous point.
 
@@ -198,6 +217,7 @@ FreeDOS ships a proper stick image — `FD14-LiteUSB.zip` → `FD14LITE.img`
 Build it from the same working directory as the CD, with the same payload:
 
 ```sh
+set -e
 curl -LO https://download.freedos.org/1.4/FD14-LiteUSB.zip
 unzip FD14-LiteUSB.zip FD14LITE.img && mv FD14LITE.img ASM1062-FlashUSB.img
 
@@ -208,6 +228,7 @@ rm /tmp/usbmnt/freedos/bin/welcome.bat
 cp 0076_01.ROM AHCI.BAT spiupd.exe dos4gw.exe /tmp/usbmnt/
 printf 'RUN: AHCI.BAT — expect PASS\r\n' > /tmp/usbmnt/FLASH.TXT
 hdiutil detach diskN            # the whole-disk number, not the s1 slice
+set +e
 ```
 
 The edits touch only files; the MBR and the partition's boot record stay
@@ -233,7 +254,7 @@ predates the driver — use the CD.
 |---|---|---|
 | `/Users/Shared/ASM1062-Flash-CD.iso` (cMP) | El Torito CD, flasher payload, **catalog-patched** | `54483698fb591a8cf2106dc366daf1bb` |
 | `/Users/Shared/ASM1062-FlashUSB.img` (cMP) | MBR stick image, same payload | `f9cdca1dbdb51b84d9a092c5effa980a` |
-| `/tmp/fdboot.img` (build Mac) | modified FreeDOS 1.4 floppy | — |
+| `fdboot.img` (build Mac, working directory) | modified FreeDOS 1.4 floppy | — |
 | firmware source | `https://ableconn.com/upload/ASM1062-FW_210906-RE1062.A22.zip` (210906_00_76_01 A22) | — |
 
 A rebuild will not reproduce these md5s — the ISO carries timestamps and the
