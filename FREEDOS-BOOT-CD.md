@@ -57,8 +57,9 @@ Strip the installer so boot lands on a plain `A:\>` prompt:
 
 ```sh
 set -e
-rm /tmp/fdmnt/SETUP.BAT                        # fdauto.bat guards with `if exist`
-rm /tmp/fdmnt/freedos/bin/welcome.bat          # otherwise runs at :Done
+test -f /tmp/fdmnt/fdauto.bat                   # layout is what these paths assume
+rm -f /tmp/fdmnt/SETUP.BAT                      # fdauto.bat guards with `if exist`
+rm -f /tmp/fdmnt/freedos/bin/welcome.bat        # otherwise runs at :Done
 set +e
 ```
 
@@ -223,8 +224,9 @@ unzip FD14-LiteUSB.zip FD14LITE.img && mv FD14LITE.img ASM1062-FlashUSB.img
 
 mkdir -p /tmp/usbmnt
 hdiutil attach ASM1062-FlashUSB.img -mountpoint /tmp/usbmnt   # prints diskN and diskNs1
-rm /tmp/usbmnt/SETUP.BAT
-rm /tmp/usbmnt/freedos/bin/welcome.bat
+test -f /tmp/usbmnt/fdauto.bat
+rm -f /tmp/usbmnt/SETUP.BAT
+rm -f /tmp/usbmnt/freedos/bin/welcome.bat
 cp 0076_01.ROM AHCI.BAT spiupd.exe dos4gw.exe /tmp/usbmnt/
 printf 'RUN: AHCI.BAT — expect PASS\r\n' > /tmp/usbmnt/FLASH.TXT
 hdiutil detach diskN            # the whole-disk number, not the s1 slice
