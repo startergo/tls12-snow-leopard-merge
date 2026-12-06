@@ -2,8 +2,14 @@
 
 Runbook for building a DOS boot disc that runs on a Mac Pro 3,1–5,1 (Snow Leopard
 era, no Boot Camp required) — built and proven 2026-11-24 to flash the ASMedia
-ASM106x SATA card's firmware (`spiupd`, `PASS : 2`). Same recipe works for any
-DOS-era utility: SSD firmware, RAID card flashers, BIOS tools.
+ASM106x SATA card's firmware (`spiupd`, `PASS : 2`). Building the disc is
+payload-agnostic; the flashing steps under "Boot and run" are specific to the
+ASM106x `spiupd` package and are not a general firmware-flashing procedure.
+
+The steps below use the worked example's names throughout —
+`ASM1062-Flash-CD.iso` for the disc, `ASM1062-FlashUSB.img` for the stick —
+so the build, verify, burn and `dd` commands all refer to the same files.
+Rename them if you like, but rename them everywhere.
 
 ## Why a CD and not USB
 
@@ -22,8 +28,13 @@ DOS-era utility: SSD firmware, RAID card flashers, BIOS tools.
 - Your payload — files the DOS program needs, ≤ ~700 KB to fit the floppy image
 - The cMP with its optical drive, one blank CD-R
 - ISO transfer: `scp` to the cMP (works even with a dead Bluetooth mouse — everything is headless-able)
+- For the USB appendix only: **FreeDOS 1.4 LiteUSB** — `https://download.freedos.org/1.4/FD14-LiteUSB.zip`
 
 ## Build
+
+Run each block from an empty working directory, and as one unit: the steps
+are chained with `&&` so a failed preparation stops before anything is built
+from stale contents.
 
 ### 1. Prepare the floppy image
 
@@ -31,8 +42,11 @@ DOS-era utility: SSD firmware, RAID card flashers, BIOS tools.
 curl -LO https://download.freedos.org/1.4/FD14-FloppyEdition.zip
 unzip FD14-FloppyEdition.zip 144m/x86BOOT.img && mv 144m/x86BOOT.img fdboot.img
 
+mkdir -p /tmp/fdmnt                      # create the mountpoint explicitly
 hdiutil attach fdboot.img -mountpoint /tmp/fdmnt
 ```
+
+Note the `diskN` the attach prints — the detach below needs it.
 
 Strip the installer so boot lands on a plain `A:\>` prompt:
 
@@ -42,7 +56,8 @@ rm /tmp/fdmnt/freedos/bin/welcome.bat          # otherwise runs at :Done
 ```
 
 Drop the payload in (worked example: ASM1062 flasher from Ableconn
-`ASM1062-FW_210906-RE1062.A22.zip` → inner `RE1062.A22/`):
+`ASM1062-FW_210906-RE1062.A22.zip` → inner `RE1062.A22/`; the stripped image
+has about 790 KB free, which is the payload's budget):
 
 ```sh
 cp 0076_01.ROM AHCI.BAT spiupd.exe dos4gw.exe /tmp/fdmnt/
@@ -52,9 +67,12 @@ hdiutil detach diskN            # the disk number from the attach output
 
 ### 2. Build the El Torito ISO
 
+The staging directory is recreated on every run, so a rebuild always picks up
+the current `fdboot.img`:
+
 ```sh
-mkdir cdtree && cp fdboot.img cdtree/
-hdiutil makehybrid -iso -o flash-cd.iso -eltorito-boot fdboot.img cdtree
+rm -rf cdtree && mkdir cdtree && cp fdboot.img cdtree/ \
+  && hdiutil makehybrid -iso -o ASM1062-Flash-CD.iso -eltorito-boot fdboot.img cdtree
 ```
 
 ### 3. Patch the boot catalog — DO NOT SKIP
@@ -62,14 +80,23 @@ hdiutil makehybrid -iso -o flash-cd.iso -eltorito-boot fdboot.img cdtree
 **`hdiutil makehybrid -eltorito-boot` writes an EMPTY default boot entry** (all
 zeros at catalog offset 0x20). The ISO then greps fine for `EL TORITO
 SPECIFICATION` but is *not* bootable — Finder mounts it as a data CD and the
-Apple boot picker ignores it. Verified the hard way on 2026-11-24. Fix:
+Apple boot picker ignores it. Verified the hard way on 2026-11-24, and
+reproduced on every `makehybrid` run since (twice more on 2026-12-06). Fix —
+the catalog's sector is read
+from the Boot Record descriptor (sector 17, bytes 71–74), never assumed:
 
 ```sh
 python3 - <<'EOF'
 import struct
-f = open('flash-cd.iso', 'r+b')
+f = open('ASM1062-Flash-CD.iso', 'r+b')
 SEC = 2048
-f.seek(16*SEC); pvd = f.read(SEC)              # PVD -> root dir record
+# Boot Record volume descriptor (sector 17) -> boot catalog LBA at bytes 71-74
+f.seek(17*SEC); brv = f.read(SEC)
+assert brv[0] == 0 and brv[1:6] == b'CD001' \
+    and brv[7:39].rstrip(b'\0') == b'EL TORITO SPECIFICATION', "no El Torito boot record"
+cat_lba = struct.unpack('<I', brv[71:75])[0]
+# PVD (sector 16) -> root directory -> FDBOOT.IMG extent
+f.seek(16*SEC); pvd = f.read(SEC)
 root = pvd[156:156+34]
 f.seek(struct.unpack('<I', root[2:6])[0]*SEC); rd = f.read(SEC)
 img_lba = None; off = 0
@@ -80,19 +107,27 @@ while off < len(rd):                            # find FDBOOT.IMG extent
     if not (rec[25] & 2) and rec[33:33+rec[32]].startswith(b'FDBOOT.IMG'):
         img_lba = struct.unpack('<I', rec[2:6])[0]
     off += ln
-assert img_lba is not None
-# catalog LBA is in Boot Record VD (sector 17) bytes 71-74; makehybrid puts it at 19
-f.seek(19*SEC + 0x20)
+assert img_lba is not None, "FDBOOT.IMG not found in the ISO root directory"
+# default boot entry = catalog sector + 0x20
+f.seek(cat_lba*SEC + 0x20)
 f.write(bytes([0x88, 0x02, 0, 0, 0, 0, 1, 0]) + struct.pack('<I', img_lba) + b'\0'*20)
 # 0x88 = bootable, 0x02 = 1.44 MB floppy emulation, sector count 1, image LBA
 f.close()
+print("boot catalog patched at sector %d (FDBOOT.IMG at %d)" % (cat_lba, img_lba))
 EOF
 ```
 
+(On this host's `makehybrid` the catalog lands at sector 19; the script does
+not depend on that.)
+
 ### 4. Verify before burning
 
+Read the catalog sector from the same Boot Record field, so the check cannot
+pass just because it looks at a stale hard-coded sector:
+
 ```sh
-dd if=flash-cd.iso bs=2048 skip=19 count=1 | hexdump -C | head -4
+CAT=$(python3 -c "import struct; f=open('ASM1062-Flash-CD.iso','rb'); f.seek(17*2048); print(struct.unpack('<I', f.read(2048)[71:75])[0])")
+dd if=ASM1062-Flash-CD.iso bs=2048 skip="$CAT" count=1 | hexdump -C | head -4
 ```
 
 Expect: validation entry `01 … 55 aa` ending at offset 0x1F, then at **0x20**:
@@ -105,10 +140,32 @@ Any Mac with a burner works; over ssh on the cMP (10.6's `hdiutil burn` waits
 for media, so insert the blank CD-R when it pauses):
 
 ```sh
-scp flash-cd.iso slmacpro:/Users/Shared/
+scp ASM1062-Flash-CD.iso slmacpro:/Users/Shared/
 ssh slmacpro
-hdiutil burn /Users/Shared/flash-cd.iso        # auto-verifies disc vs image, ejects
+hdiutil burn /Users/Shared/ASM1062-Flash-CD.iso     # auto-verifies disc vs image, ejects
 ```
+
+## Before you flash
+
+What is at risk is only the SPI flash chip on the card (an MX25L2006E, 256 KB,
+holding the option ROM). The disks attached to the card and their data are not
+touched by any of this.
+
+- **Back up the current image if you can.** `spiupd` prints the controller and
+  chip it found (`Found 2 ASM 2106B controller`, `MX25L2006E`) before it
+  writes — note them down. No backup switch of `spiupd` was used or verified
+  here; the dependable way to keep the original firmware is to read the chip
+  off-card or in-circuit with an external programmer (CH341A + SOIC‑8 clip and
+  its read utility) before flashing.
+- **If the flasher aborts before writing** (e.g. it does not recognise the
+  SPI chip) nothing has changed — power off and reconsider.
+- **If the write fails or power is lost mid-write**, the option ROM is garbage.
+  The card is not permanently bricked: its firmware lives in a reprogrammable
+  SPI chip. Either boot the CD again and re-run the flasher (it drives the
+  chip through the controller's PCI registers, not through the option ROM —
+  untested here, the 2026-11-24 flash completed on the first run), or, if the
+  Mac will not boot with the card fitted, rewrite the chip with the external
+  programmer from the previous point.
 
 ## Boot and run
 
@@ -137,14 +194,32 @@ diskutil list                                                # RAID members may 
 ## Appendix: USB stick variant (OpenCore boxes only)
 
 FreeDOS ships a proper stick image — `FD14-LiteUSB.zip` → `FD14LITE.img`
-(MBR + active FAT16, boot records verified intact; unlike the floppy-in-ISO
-above, nothing needs patching). Prepare identically (mount, `rm SETUP.BAT`,
-`rm freedos/bin/welcome.bat`, add payload, detach). Write it at the cMP:
+(MBR + active FAT16; unlike the floppy-in-ISO above, nothing needs patching).
+Build it from the same working directory as the CD, with the same payload:
 
 ```sh
+curl -LO https://download.freedos.org/1.4/FD14-LiteUSB.zip
+unzip FD14-LiteUSB.zip FD14LITE.img && mv FD14LITE.img ASM1062-FlashUSB.img
+
+mkdir -p /tmp/usbmnt
+hdiutil attach ASM1062-FlashUSB.img -mountpoint /tmp/usbmnt   # prints diskN and diskNs1
+rm /tmp/usbmnt/SETUP.BAT
+rm /tmp/usbmnt/freedos/bin/welcome.bat
+cp 0076_01.ROM AHCI.BAT spiupd.exe dos4gw.exe /tmp/usbmnt/
+printf 'RUN: AHCI.BAT — expect PASS\r\n' > /tmp/usbmnt/FLASH.TXT
+hdiutil detach diskN            # the whole-disk number, not the s1 slice
+```
+
+The edits touch only files; the MBR and the partition's boot record stay
+byte-identical to `FD14LITE.img` (re-checked on 2026-12-06).
+Transfer and write it at the cMP:
+
+```sh
+scp ASM1062-FlashUSB.img slmacpro:/Users/Shared/
+ssh slmacpro
 diskutil list                                   # stick = new diskN (not disk0-3!)
 sudo diskutil unmountDisk /dev/diskN
-sudo dd if=/Users/Shared/flash-usb.img of=/dev/rdiskN bs=1m
+sudo dd if=/Users/Shared/ASM1062-FlashUSB.img of=/dev/rdiskN bs=1m
 ```
 
 It boots **only** from an OpenCore picker that includes `OpenLegacyBoot.efi`
@@ -160,3 +235,9 @@ predates the driver — use the CD.
 | `/Users/Shared/ASM1062-FlashUSB.img` (cMP) | MBR stick image, same payload | `f9cdca1dbdb51b84d9a092c5effa980a` |
 | `/tmp/fdboot.img` (build Mac) | modified FreeDOS 1.4 floppy | — |
 | firmware source | `https://ableconn.com/upload/ASM1062-FW_210906-RE1062.A22.zip` (210906_00_76_01 A22) | — |
+
+A rebuild will not reproduce these md5s — the ISO carries timestamps and the
+payload files are yours — so judge a rebuild by the structure in step 4, not by
+checksum. (Steps 1–4 and the USB appendix were re-run on 2026-12-06 with a
+stand-in payload; the patched entry came out byte-identical to the original
+hard-catalog-sector script.)
